@@ -1,0 +1,226 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { classifyIpType } from '../server/services/analyzer.js';
+
+test('8.8.8.8 is classified as Public DNS Resolver (Google Public DNS) with 99% confidence', () => {
+  const res = classifyIpType({
+    ip: '8.8.8.8',
+    asn: 'AS15169',
+    ptr: 'dns.google',
+    orgText: 'Google LLC Google Public DNS',
+    ipApi: { isp: 'Google LLC', org: 'Google Public DNS', as: 'AS15169 Google LLC', asname: 'GOOGLE', hosting: true, mobile: false },
+    shodan: { ports: [53, 443], tags: [] },
+  });
+  assert.equal(res.code, 'public_dns');
+  assert.equal(res.isPublicDns, true);
+  assert.equal(res.isAnycast, true);
+  assert.equal(res.isDatacenter, false);
+  assert.equal(res.vendor, 'Google Public DNS');
+  assert.equal(res.confidence, 99);
+  assert.equal(res.ispStructure.code, 'public_dns_infra');
+});
+
+test('Major global and Chinese public DNS IPs (1.1.1.1, 9.9.9.9, 223.5.5.5, 114.114.114.114, A-Root, IPv6) resolve to public_dns', () => {
+  const cases = [
+    ['1.1.1.1', 'AS13335', 'one.one.one.one', 'Cloudflare Public DNS (1.1.1.1)'],
+    ['9.9.9.9', 'AS19281', 'dns9.quad9.net', 'Quad9 Public DNS'],
+    ['223.5.5.5', 'AS37963', 'public1.alidns.com', 'Alibaba Public DNS (AliDNS)'],
+    ['114.114.114.114', 'AS137702', 'public1.114dns.com', '114DNS Public DNS'],
+    ['2001:4860:4860::8888', 'AS15169', 'dns.google', 'Google Public DNS'],
+    ['198.41.0.4', 'AS26415', 'a.root-servers.net', 'A-Root DNS Server (Verisign)'],
+  ];
+
+  for (const [ip, asn, ptr, expectedVendor] of cases) {
+    const res = classifyIpType({ ip, asn, ptr, orgText: expectedVendor });
+    assert.equal(res.code, 'public_dns', `${ip} should be public_dns`);
+    assert.equal(res.isPublicDns, true);
+    assert.equal(res.isDatacenter, false);
+    assert.equal(res.vendor, expectedVendor);
+  }
+});
+
+test('Cloudflare CDN edge (104.16.132.229) is distinguished as cdn rather than generic datacenter', () => {
+  const res = classifyIpType({
+    ip: '104.16.132.229',
+    asn: 'AS13335',
+    ptr: null,
+    orgText: 'Cloudflare, Inc.',
+    ipApi: { hosting: true },
+  });
+  assert.equal(res.code, 'cdn');
+  assert.equal(res.isCdn, true);
+  assert.equal(res.isAnycast, true);
+  assert.equal(res.isDatacenter, false);
+  assert.equal(res.vendor, 'Cloudflare CDN / Edge');
+});
+
+test('GitHub first-party infrastructure (140.82.121.4) is classified as platform', () => {
+  const res = classifyIpType({
+    ip: '140.82.121.4',
+    asn: 'AS36459',
+    ptr: 'lb-140-82-121-4-fra.github.com',
+    orgText: 'GitHub, Inc.',
+    ipApi: { hosting: true },
+  });
+  assert.equal(res.code, 'platform');
+  assert.equal(res.isPlatform, true);
+  assert.equal(res.isDatacenter, false);
+  assert.equal(res.vendor, 'GitHub');
+});
+
+test('China Telecom IDC web server (180.101.50.188) is classified as carrier_idc datacenter, NOT mobile', () => {
+  const res = classifyIpType({
+    ip: '180.101.50.188',
+    asn: 'AS134756',
+    ptr: null,
+    orgText: 'China Telecom Chinanet JS ChinaNet-NANJING-JISHAN-IDC',
+    ipApi: {
+      isp: 'China Telecom',
+      org: 'Chinanet JS',
+      as: 'AS134756 CHINANET Nanjing Jishan IDC network',
+      asname: 'ChinaNet-NANJING-JISHAN-IDC',
+      mobile: true,
+      hosting: false,
+    },
+    shodan: { ports: [80, 443], hostnames: ['www.baidu.com.cn', 'baidu.com'], tags: ['mptcp'] },
+  });
+  assert.equal(res.code, 'datacenter');
+  assert.equal(res.subType, 'carrier_idc');
+  assert.equal(res.isMobile, false);
+  assert.equal(res.isDatacenter, true);
+});
+
+test('Carrier authoritative nameserver (203.80.96.10 ns1o.ctihk.com) is classified as isp_infra, not home broadband', () => {
+  const res = classifyIpType({
+    ip: '203.80.96.10',
+    asn: 'AS9269',
+    ptr: 'ns1o.ctihk.com',
+    orgText: 'Hong Kong Broadband Network Limited',
+    ipApi: { hosting: false, mobile: false },
+  });
+  assert.equal(res.code, 'isp_infra');
+  assert.equal(res.isIspInfra, true);
+  assert.equal(res.isResidential, false);
+});
+
+test('Consumer residential broadband with SPFBL 127.0.0.4 attribute keeps residential classification and records benign signal', () => {
+  const res = classifyIpType({
+    ip: '73.15.22.10',
+    asn: 'AS7922',
+    ptr: 'c-73-15-22-10.hsd1.ca.comcast.net',
+    orgText: 'Comcast Cable Communications',
+    ipApi: { hosting: false, mobile: false, proxy: false },
+    dnsbl: {
+      results: [{ zone: 'dnsbl.spfbl.net', status: 'attribute', rawCodes: ['127.0.0.4'] }],
+    },
+  });
+  assert.equal(res.code, 'residential');
+  assert.equal(res.isResidential, true);
+  assert.equal(res.ispStructure.code, 'dual_isp');
+  assert.ok(res.signals.some((s) => s.includes('SPFBL 127.0.0.4')));
+});
+
+test('Linode VPS (cloud_vps), Mullvad VPN (vpn_hosting), and genuine cellular mobile are cleanly differentiated', () => {
+  const vps = classifyIpType({
+    ip: '198.51.100.205',
+    asn: 'AS63949',
+    ptr: '198-51-100-205.ip.linodeusercontent.com',
+    orgText: 'Akamai Technologies, Inc.',
+    ipApi: { hosting: true },
+  });
+  assert.equal(vps.code, 'datacenter');
+  assert.equal(vps.subType, 'cloud_vps');
+
+  const vpn = classifyIpType({
+    ip: '45.142.26.2',
+    asn: 'AS198093',
+    ptr: null,
+    orgText: 'Mullvad VPN',
+    ipApi: { hosting: true },
+  });
+  assert.equal(vpn.code, 'datacenter');
+  assert.equal(vpn.subType, 'vpn_hosting');
+
+  const mob = classifyIpType({
+    ip: '172.56.21.4',
+    asn: 'AS21928',
+    ptr: null,
+    orgText: 'T-Mobile USA, Inc.',
+    ipApi: { mobile: true, hosting: false },
+    shodan: { ports: [] },
+  });
+  assert.equal(mob.code, 'mobile');
+  assert.equal(mob.isMobile, true);
+});
+
+test('Self-reported residential IP operated by hosting / cloud / transit / non-broadband provider is classified by actual provider and flagged as residentialSpoofed', () => {
+  // Case 1: Hosting/Cloud provider with spoofed residential PTR & ProxyCheck=Residential
+  const fakeCloudRes = classifyIpType({
+    ip: '198.51.100.45',
+    asn: 'AS63949',
+    ptr: 'home-dsl-45.example-broadband.net',
+    orgText: 'Linode LLC',
+    ipApi: { hosting: false, mobile: false },
+    proxyCheck: { type: 'Residential' },
+    peeringDb: { infoType: 'Content', name: 'Linode AS63949', found: true },
+  });
+  assert.equal(fakeCloudRes.code, 'datacenter');
+  assert.equal(fakeCloudRes.isResidential, false);
+  assert.equal(fakeCloudRes.residentialSpoofed, true);
+  assert.notEqual(fakeCloudRes.ispStructure.code, 'dual_isp');
+
+  // Case 2: B2B Transit / Wholesale NSP (Cogent AS174) with residential PTR & RDAP residential label
+  const fakeTransitRes = classifyIpType({
+    ip: '38.100.20.10',
+    asn: 'AS174',
+    ptr: 'broadband-38-100-20-10.isp-home.net',
+    orgText: 'Cogent Communications',
+    ipApi: { hosting: false, mobile: false },
+    rdap: { netname: 'HOME-RESIDENTIAL-POOL', org: 'Cogent Communications' },
+    peeringDb: { infoType: 'NSP', name: 'Cogent Communications, Inc.', found: true },
+  });
+  assert.equal(fakeTransitRes.code, 'transit');
+  assert.equal(fakeTransitRes.isTransit, true);
+  assert.equal(fakeTransitRes.isResidential, false);
+  assert.equal(fakeTransitRes.residentialSpoofed, true);
+
+  // Case 3: Non-broadband enterprise LLC self-reporting as residential via PTR
+  const fakeEnterpriseRes = classifyIpType({
+    ip: '203.0.113.55',
+    asn: 'AS399999',
+    ptr: 'home-fiber-55.apexcorp.com',
+    orgText: 'Apex Solutions LLC',
+    ipApi: { hosting: false, mobile: false },
+    peeringDb: { infoType: 'Enterprise', name: 'Apex Solutions LLC', found: true },
+  });
+  assert.equal(fakeEnterpriseRes.code, 'business');
+  assert.equal(fakeEnterpriseRes.isResidential, false);
+  assert.equal(fakeEnterpriseRes.residentialSpoofed, true);
+
+  // Case 4: Unlisted stealth hosting block caught via X4BNet Datacenter CIDR even when ipApi.hosting=false
+  const stealthDc = classifyIpType({
+    ip: '198.51.100.88',
+    asn: 'AS399998',
+    ptr: 'res-pool-88.unknownnet.io',
+    orgText: 'Unknown Net Ltd',
+    ipApi: { hosting: false, mobile: false },
+    feedsRes: { x4bnetDc: { listed: true, cidr: '198.51.100.0/24' } },
+  });
+  assert.equal(stealthDc.code, 'datacenter');
+  assert.equal(stealthDc.isDatacenter, true);
+  assert.equal(stealthDc.residentialSpoofed, true);
+
+  // Case 5: Real regional broadband ISP verified via PeeringDB Cable/DSL/ISP stays genuine residential
+  const realRegionalIsp = classifyIpType({
+    ip: '198.51.100.99',
+    asn: 'AS399997',
+    ptr: 'dyn-99.localfiber.net',
+    orgText: 'LocalTown Communications',
+    ipApi: { hosting: false, mobile: false },
+    peeringDb: { infoType: 'Cable/DSL/ISP', name: 'LocalTown Fiber', found: true },
+  });
+  assert.equal(realRegionalIsp.code, 'residential');
+  assert.equal(realRegionalIsp.isResidential, true);
+  assert.equal(realRegionalIsp.residentialSpoofed, false);
+  assert.equal(realRegionalIsp.ispStructure.code, 'dual_isp');
+});
