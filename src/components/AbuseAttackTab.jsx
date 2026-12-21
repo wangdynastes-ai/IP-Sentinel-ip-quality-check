@@ -17,11 +17,12 @@ import { useI18n } from '../i18n/index.jsx';
 export default function AbuseAttackTab({ report, onSelectIp }) {
   const { t, getDnsblCategory } = useI18n();
   const [dnsblFilter, setDnsblFilter] = useState('all');
-  const { abuse, dnsbl, subnetContamination } = report;
+  const { abuse, dnsbl, subnetContamination, whitelist } = report;
   const shodan = abuse.shodan;
   const sans = abuse.sansIsc;
   const sfs = abuse.stopForumSpam;
   const feeds = abuse.threatFeeds || {};
+  const wl = whitelist || { isWhitelisted: false, matchCount: 0, dnswl: null, matches: [] };
 
   const noticeCount = (dnsbl.results || []).filter((item) =>
     ['suspicious', 'attribute', 'unknown_code'].includes(item.status)
@@ -45,12 +46,17 @@ export default function AbuseAttackTab({ report, onSelectIp }) {
   const hasProData = Boolean(abuse.abuseIpdb || abuse.ipqs || abuse.virusTotal);
 
   const feedRows = [
-    { name: 'Spamhaus DROP / DROPv6 (IPv4+IPv6 CIDR)', hit: Boolean(feeds.spamhausDrop?.listed), extra: feeds.spamhausDrop?.listed ? `${feeds.spamhausDrop.cidr} ${feeds.spamhausDrop.sbl || ''}` : null },
+    { name: 'Spamhaus DROP / DROPv6 (IPv4+IPv6 · EDROP)', hit: Boolean(feeds.spamhausDrop?.listed), extra: feeds.spamhausDrop?.listed ? `${feeds.spamhausDrop.cidr} ${feeds.spamhausDrop.sbl || ''}` : null },
     { name: 'FireHOL Level 1 (High-Confidence CIDR)', hit: Boolean(feeds.fireholL1?.listed), extra: feeds.fireholL1?.listed ? feeds.fireholL1.cidr : null },
     { name: 'FireHOL Level 2 (20k Active Attack CIDR)', hit: Boolean(feeds.fireholL2?.listed), extra: feeds.fireholL2?.listed ? feeds.fireholL2.cidr : null },
     { name: 'FireHOL Level 3 (15k 30d Attack/Exploit CIDR)', hit: Boolean(feeds.fireholL3?.listed), extra: feeds.fireholL3?.listed ? feeds.fireholL3.cidr : null },
-    { name: 'AbuseIPDB 100%-Confidence (128k 7d Feed)', hit: Boolean(feeds.abuseipdbS100Listed) },
+    { name: 'FireHOL Webserver (Web Exploit / SQLi CIDR)', hit: Boolean(feeds.fireholWebserver?.listed), extra: feeds.fireholWebserver?.listed ? feeds.fireholWebserver.cidr : null },
+    { name: 'FireHOL Webclient (Malware / Phishing CIDR)', hit: Boolean(feeds.fireholWebclient?.listed), extra: feeds.fireholWebclient?.listed ? feeds.fireholWebclient.cidr : null },
+    { name: 'FireHOL Abusers 30d (174k Aggregated CIDR)', hit: Boolean(feeds.fireholAbusers30d?.listed), extra: feeds.fireholAbusers30d?.listed ? feeds.fireholAbusers30d.cidr : null },
+    { name: 'SANS DShield Top 20 Attacking /24 Subnets', hit: Boolean(feeds.dshieldTop20?.listed), extra: feeds.dshieldTop20?.listed ? feeds.dshieldTop20.cidr : null },
+    { name: 'AbuseIPDB 100%-Confidence (193k 30d Feed)', hit: Boolean(feeds.abuseipdbS100Listed) },
     { name: 'abuse.ch Feodo Botnet C2', hit: Boolean(feeds.feodoBotnetC2) },
+    { name: 'Cybercrime Tracker Malware / C2', hit: Boolean(feeds.cybercrimeListed) },
     { name: 'Blocklist.de (48h Attackers)', hit: Boolean(feeds.blocklistDeActiveAttacker) },
     { name: 'CINS Army Threat Actors', hit: Boolean(feeds.cinsArmyThreatActor) },
     { name: 'Proofpoint Emerging Threats', hit: Boolean(feeds.emergingThreatsCompromised) },
@@ -67,11 +73,39 @@ export default function AbuseAttackTab({ report, onSelectIp }) {
     { name: 'X4BNet Commercial VPN (IPv4+IPv6 CIDR)', hit: Boolean(feeds.x4bnetVpn?.listed), extra: feeds.x4bnetVpn?.listed ? feeds.x4bnetVpn.cidr : null },
     { name: 'Global Datacenter / VPN Ranges (123k IPv4+IPv6 CIDR)', hit: Boolean(feeds.x4bnetDc?.listed), infoOnly: true, extra: feeds.x4bnetDc?.listed ? feeds.x4bnetDc.cidr : null },
     { name: 'IPcat Named Datacenters (3.4k Ranges)', hit: Boolean(feeds.ipcatDc?.listed), infoOnly: true, extra: feeds.ipcatDc?.listed ? `${feeds.ipcatDc.vendor}` : null },
-    { name: 'Verified Official Crawlers (Googlebot / Bingbot / GPTBot)', hit: Boolean(feeds.verifiedCrawler?.listed), infoOnly: true, extra: feeds.verifiedCrawler?.listed ? `${feeds.verifiedCrawler.bot} (${feeds.verifiedCrawler.cidr})` : null },
+    { name: 'Verified Official Crawlers (8 Search & AI Bots)', hit: Boolean(feeds.verifiedCrawler?.listed), infoOnly: true, extra: feeds.verifiedCrawler?.listed ? `${feeds.verifiedCrawler.bot} (${feeds.verifiedCrawler.cidr})` : null },
     { name: 'Mullvad VPN Official Relays', hit: Boolean(feeds.mullvadVpn?.listed), extra: feeds.mullvadVpn?.listed ? feeds.mullvadVpn.hostname : null },
     { name: 'NordVPN Official Servers', hit: Boolean(feeds.nordVpn?.listed), extra: feeds.nordVpn?.listed ? feeds.nordVpn.hostname : null },
     { name: 'IVPN Official Relays', hit: Boolean(feeds.ivpn?.listed), extra: feeds.ivpn?.listed ? feeds.ivpn.hostname : null },
     { name: 'Live Open Proxy Lists (Monosans / Proxifly / JetKai / ProxyScrape / FireHOL)', hit: Boolean(feeds.openProxy?.listed), extra: feeds.openProxy?.listed ? `${feeds.openProxy.source} · ${feeds.openProxy.protocol}${feeds.openProxy.port ? `:${feeds.openProxy.port}` : ''}` : null },
+  ];
+
+  const wlRows = [
+    {
+      name: t('wlDnswlRow'),
+      hit: Boolean(wl.dnswl?.listed),
+      extra: wl.dnswl?.listed ? `${wl.dnswl.rawCode} · ${wl.dnswl.categoryLabel} (${wl.dnswl.trustLabel})` : wl.dnswl?.reason || 'NXDOMAIN',
+    },
+    {
+      name: t('wlCdnRow'),
+      hit: (feeds.officialWhitelistInfra || []).some((m) => m.category === 'cdn'),
+      extra: (feeds.officialWhitelistInfra || []).filter((m) => m.category === 'cdn').map((m) => `${m.name} (${m.cidr})`).join(', ') || null,
+    },
+    {
+      name: t('wlPlatformRow'),
+      hit: (feeds.officialWhitelistInfra || []).some((m) => m.category === 'platform'),
+      extra: (feeds.officialWhitelistInfra || []).filter((m) => m.category === 'platform').map((m) => `${m.name} (${m.cidr})`).join(', ') || null,
+    },
+    {
+      name: t('wlCrawlerRow'),
+      hit: Boolean(feeds.verifiedCrawler?.listed),
+      extra: feeds.verifiedCrawler?.listed ? `${feeds.verifiedCrawler.bot} (${feeds.verifiedCrawler.cidr})` : null,
+    },
+    {
+      name: t('wlPublicDnsRow'),
+      hit: (wl.matches || []).some((m) => m.category === 'public_dns'),
+      extra: (wl.matches || []).find((m) => m.category === 'public_dns')?.detail || null,
+    },
   ];
 
   const feedHitCount = feedRows.filter((f) => f.hit && !f.infoOnly).length;
@@ -115,7 +149,42 @@ export default function AbuseAttackTab({ report, onSelectIp }) {
         </div>
       </div>
 
-      {/* 9-Feed Threat Matrix + /24 Subnet Contamination */}
+      {/* Official Whitelist & Trust-List Verification Panel */}
+      <div className="panel">
+        <div className="panel-header">
+          <div>
+            <h3 className="panel-title">
+              <ShieldCheck size={17} color={wl.isWhitelisted ? 'var(--emerald)' : 'var(--accent)'} />
+              {t('wlPanelTitle')}
+            </h3>
+            <div className="panel-subtitle" style={{ marginTop: 2 }}>
+              {t('wlPanelSub')}
+            </div>
+          </div>
+          <span className={`tab-badge ${wl.isWhitelisted ? 'badge-ok' : 'badge-neutral'}`}>
+            {wl.isWhitelisted ? t('wlBadgeVerified', { count: wl.matchCount }) : t('wlBadgeNotListed')}
+          </span>
+        </div>
+        <div className="leak-list">
+          {wlRows.map((row) => (
+            <div key={row.name} className="leak-row">
+              <div>
+                <span style={{ fontWeight: 500 }}>{row.name}</span>
+                {row.extra && (
+                  <span className="mono" style={{ marginLeft: 8, fontSize: 11.5, color: row.hit ? 'var(--emerald)' : 'var(--text-muted)' }}>
+                    {row.extra}
+                  </span>
+                )}
+              </div>
+              <span className={`tab-badge ${row.hit ? 'badge-ok' : 'badge-neutral'}`}>
+                {row.hit ? t('wlHitBadge') : t('wlMissBadge')}
+              </span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* 32-Feed Threat Matrix + /24 Subnet Contamination */}
       <div className="grid-2">
         <div className="panel">
           <div className="panel-header">

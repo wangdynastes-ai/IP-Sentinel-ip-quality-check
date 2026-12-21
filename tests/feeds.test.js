@@ -9,6 +9,7 @@ import {
   buildLazyIpv6CidrIndex,
   matchLazyIpv6CidrIndex,
   binarySearchSortedIpv4Blob,
+  binarySearchSortedIpv4CidrBlob,
 } from '../server/services/feeds.js';
 
 test('buildBucketedCidrIndex + matchBucketedCidrIndex matches /8, /16, /24, /32 CIDRs accurately and ignores comments', () => {
@@ -127,4 +128,28 @@ test('binarySearchSortedIpv4Blob locates first, middle, and last IPs in O(log N)
   assert.equal(binarySearchSortedIpv4Blob(sortedBlob, '101.100.176.198'), false);
   assert.equal(binarySearchSortedIpv4Blob(sortedBlob, '101.100.176.200'), false);
   assert.equal(binarySearchSortedIpv4Blob(sortedBlob, '223.255.255.254'), false);
+});
+
+test('binarySearchSortedIpv4CidrBlob matches sorted non-overlapping bare IPs and CIDRs in O(log N)', () => {
+  const netset = [
+    '# firehol_abusers_30d sample',
+    '# Entries : 5',
+    '1.0.210.182',
+    '1.10.16.0/20',
+    '45.62.100.0/24',
+    '198.51.100.42',
+    '223.255.145.0/24',
+  ].join('\n');
+
+  assert.deepEqual(binarySearchSortedIpv4CidrBlob(netset, '1.0.210.182'), { cidr: '1.0.210.182/32' });
+  assert.deepEqual(binarySearchSortedIpv4CidrBlob(netset, '1.10.20.99'), { cidr: '1.10.16.0/20' });
+  assert.deepEqual(binarySearchSortedIpv4CidrBlob(netset, '45.62.100.254'), { cidr: '45.62.100.0/24' });
+  assert.deepEqual(binarySearchSortedIpv4CidrBlob(netset, '198.51.100.42'), { cidr: '198.51.100.42/32' });
+  assert.deepEqual(binarySearchSortedIpv4CidrBlob(netset, '223.255.145.10'), { cidr: '223.255.145.0/24' });
+
+  // Boundary misses
+  assert.equal(binarySearchSortedIpv4CidrBlob(netset, '1.0.0.1'), null);
+  assert.equal(binarySearchSortedIpv4CidrBlob(netset, '1.10.32.0'), null);
+  assert.equal(binarySearchSortedIpv4CidrBlob(netset, '45.62.101.1'), null);
+  assert.equal(binarySearchSortedIpv4CidrBlob(netset, '8.8.8.8'), null);
 });

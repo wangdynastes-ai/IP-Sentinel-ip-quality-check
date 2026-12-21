@@ -502,10 +502,10 @@ export function interpretDnsblResponse(zoneConfig, { dohData = null, error = nul
  * Detailed DoH query distinguishing timeout vs HTTP/network query_error vs DNS rcode errors.
  * Falls back to secondary DoH endpoint on transport failure, timeout, HTTP error, or SERVFAIL/REFUSED.
  */
-export async function dohQueryDetailed(name, type = 'A', timeoutMs = 4500, { fetchFn = fetch } = {}) {
+export async function dohQueryDetailed(name, type = 'A', timeoutMs = 4500, { fetchFn = fetch, endpoints = DOH_ENDPOINTS } = {}) {
   let lastFailure = null;
 
-  for (const base of DOH_ENDPOINTS) {
+  for (const base of endpoints) {
     try {
       const url = `${base}?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`;
       const res = await fetchFn(url, {
@@ -729,4 +729,172 @@ export async function checkDnsbls(ip, { skipTxt = false, queryFn = null, zones =
     timeoutCount,
     results,
   };
+}
+
+const DNSWL_CATEGORIES = {
+  2: 'Financial Services',
+  3: 'Email Service Providers',
+  4: 'Organizations',
+  5: 'Service / Network Providers (ISP)',
+  6: 'Personal / Private Servers',
+  7: 'Travel / Leisure',
+  8: 'Public Sector / Government',
+  9: 'Media / Tech Companies',
+  10: 'Special Case',
+  11: 'Education / Academic',
+  12: 'Healthcare',
+  13: 'Manufacturing / Industrial',
+  14: 'Retail / Wholesale / Services',
+  15: 'Email Marketing Providers',
+};
+
+const DNSWL_TRUST_LABELS = {
+  0: 'Listed (Verified)',
+  1: 'Low Trust',
+  2: 'Medium Trust',
+  3: 'High Trust',
+};
+
+/**
+ * Pure parser for official DNSWL.org return codes (127.0.<category>.<trust>).
+ * 127.0.0.255 indicates query blocked / rate-limited and is never treated as whitelisted.
+ */
+export function interpretDnswlResponse({ dohData = null, error = null, errorType = null } = {}) {
+  if (error || errorType) {
+    const isTimeout = errorType === 'timeout';
+    return {
+      zone: 'list.dnswl.org',
+      listed: false,
+      status: isTimeout ? 'timeout' : 'query_error',
+      rawCode: null,
+      categoryCode: null,
+      categoryLabel: null,
+      trustLevel: null,
+      trustLabel: null,
+      reason: isTimeout ? 'DNSWL query timeout' : String(error?.message || error || 'Query failed'),
+    };
+  }
+
+  const rcode = typeof dohData?.Status === 'number' ? dohData.Status : null;
+  if (rcode === 3) {
+    return {
+      zone: 'list.dnswl.org',
+      listed: false,
+      status: 'not_listed',
+      rawCode: null,
+      categoryCode: null,
+      categoryLabel: null,
+      trustLevel: null,
+      trustLabel: null,
+      reason: 'NXDOMAIN',
+    };
+  }
+  if (rcode !== 0) {
+    return {
+      zone: 'list.dnswl.org',
+      listed: false,
+      status: 'query_error',
+      rawCode: null,
+      categoryCode: null,
+      categoryLabel: null,
+      trustLevel: null,
+      trustLabel: null,
+      reason: RCODE_NAMES[rcode] || `RCODE_${rcode}`,
+    };
+  }
+
+  const aRecords = (dohData?.Answer || []).filter((a) => a.type === 1 && isIPv4(a.data)).map((a) => a.data);
+  if (aRecords.length === 0) {
+    return {
+      zone: 'list.dnswl.org',
+      listed: false,
+      status: 'not_listed',
+      rawCode: null,
+      categoryCode: null,
+      categoryLabel: null,
+      trustLevel: null,
+      trustLabel: null,
+      reason: 'NODATA',
+    };
+  }
+
+  const rawCode = aRecords[0];
+  if (rawCode === '127.0.0.255' || rawCode.startsWith('127.255.255.')) {
+    return {
+      zone: 'list.dnswl.org',
+      listed: false,
+      status: 'query_error',
+      rawCode,
+      categoryCode: null,
+      categoryLabel: null,
+      trustLevel: null,
+      trustLabel: null,
+      reason: 'DNSWL rate limit / query refused',
+    };
+  }
+
+  const parts = rawCode.split('.').map(Number);
+  if (parts.length === 4 && parts[0] === 127 && parts[1] === 0 && parts[2] >= 2 && parts[2] <= 20 && parts[3] >= 0 && parts[3] <= 3) {
+    const categoryCode = parts[2];
+    const trustLevel = parts[3];
+    return {
+      zone: 'list.dnswl.org',
+      listed: true,
+      status: 'whitelisted',
+      rawCode,
+      categoryCode,
+      categoryLabel: DNSWL_CATEGORIES[categoryCode] || `Category ${categoryCode}`,
+      trustLevel,
+      trustLabel: DNSWL_TRUST_LABELS[trustLevel] || `Trust ${trustLevel}`,
+      reason: `${DNSWL_CATEGORIES[categoryCode] || 'Verified Organization'} (${DNSWL_TRUST_LABELS[trustLevel]})`,
+    };
+  }
+
+  return {
+    zone: 'list.dnswl.org',
+    listed: false,
+    status: 'unknown_code',
+    rawCode,
+    categoryCode: null,
+    categoryLabel: null,
+    trustLevel: null,
+    trustLabel: null,
+    reason: `Unknown DNSWL code ${rawCode}`,
+  };
+}
+
+export async function checkDnswl(ip, { queryFn = null } = {}) {
+  if (!isIPv4(ip)) {
+    return {
+      zone: 'list.dnswl.org',
+      supported: false,
+      listed: false,
+      status: 'skipped',
+      rawCode: null,
+      categoryCode: null,
+      categoryLabel: null,
+      trustLevel: null,
+      trustLabel: null,
+      reason: 'IPv4 only',
+      latencyMs: 0,
+    };
+  }
+
+  const t0 = Date.now();
+  // Prefer Cloudflare DoH first for list.dnswl.org because Google Public DNS often triggers DNSWL's 127.0.0.255 query limit
+  const dnswlEndpoints = ['https://cloudflare-dns.com/dns-query', 'https://dns.google/resolve'];
+  const runQuery = queryFn || ((qName, qType, ms) => dohQueryDetailed(qName, qType, ms, { endpoints: dnswlEndpoints }));
+  const reversed = ip.split('.').reverse().join('.');
+  const queryName = `${reversed}.list.dnswl.org`;
+
+  try {
+    const res = await runQuery(queryName, 'A', 3800);
+    const parsed =
+      res && res.ok === false
+        ? interpretDnswlResponse({ error: res.error, errorType: res.errorType })
+        : interpretDnswlResponse({ dohData: res && res.ok === true ? res.data : res });
+    return { supported: true, ...parsed, latencyMs: Date.now() - t0 };
+  } catch (err) {
+    return { supported: true, ...interpretDnswlResponse({ error: err }), latencyMs: Date.now() - t0 };
+  }
 }

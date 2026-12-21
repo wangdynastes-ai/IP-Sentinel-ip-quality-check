@@ -1,8 +1,52 @@
 const STUN_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:global.stun.twilio.com:3478' },
 ];
+
+const KNOWN_PUBLIC_RESOLVER_HINTS = [
+  { name: 'Cloudflare DNS', re: /cloudflare/i },
+  { name: 'Google Public DNS', re: /\bgoogle\b/i },
+  { name: 'Quad9 DNS', re: /quad9/i },
+  { name: 'Cisco OpenDNS', re: /opendns|cisco/i },
+  { name: 'AliDNS (Alibaba)', re: /alibaba|aliyun|alidns/i },
+  { name: 'DNSPod (Tencent)', re: /tencent|dnspod/i },
+  { name: 'NextDNS', re: /nextdns/i },
+  { name: 'AdGuard DNS', re: /adguard/i },
+];
+
+function detectResolverBrand(isp, org, asStr) {
+  const blob = `${isp || ''} ${org || ''} ${asStr || ''}`;
+  for (const item of KNOWN_PUBLIC_RESOLVER_HINTS) {
+    if (item.re.test(blob)) return item.name;
+  }
+  return null;
+}
+
+function parseIceCandidateLine(cand) {
+  if (!cand || typeof cand !== 'string') return null;
+  // Standard SDP candidate format: candidate:<foundation> <component> <protocol> <priority> <address> <port> typ <type> ...
+  const m = cand.match(/candidate:\S+\s+\d+\s+(udp|tcp)\s+\d+\s+(\S+)\s+(\d+)\s+typ\s+(host|srflx|prflx|relay)/i);
+  if (!m) return null;
+  const protocol = m[1].toUpperCase();
+  const address = m[2];
+  const port = Number(m[3]) || null;
+  const type = m[4].toLowerCase();
+  if (address === '0.0.0.0' || address === '::') return null;
+  const isMdns = /\.local$/i.test(address);
+  const isV6 = !isMdns && address.includes(':');
+  const isPriv = !isMdns && isPrivateIp(address);
+  return {
+    protocol,
+    address,
+    port,
+    type,
+    version: isMdns ? 'mDNS' : isV6 ? 'IPv6' : 'IPv4',
+    scope: isMdns ? 'mdns' : isPriv ? 'local' : 'public',
+  };
+}
 
 const IPV4_REGEX = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g;
 const IPV6_REGEX = /\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}\b/g;
@@ -212,13 +256,17 @@ export async function runWebRtcLeakTest(expectedPublicIp, lang = 'zh-CN') {
       supported: false,
       status: 'safe',
       label: lt(lang, 'rtcDisabled'),
+      expectedPublicIp: expectedPublicIp || null,
+      stunServers: STUN_SERVERS.map((s) => s.urls),
       publicIps: [],
       publicDetails: [],
       localIps: [],
       mdnsHosts: [],
+      candidates: [],
       leakedPublicIps: [],
       remediation: null,
       rawCount: 0,
+      testedAt: new Date().toISOString(),
     };
   }
 
@@ -226,6 +274,7 @@ export async function runWebRtcLeakTest(expectedPublicIp, lang = 'zh-CN') {
     const publicIps = new Set();
     const localIps = new Set();
     const mdnsHosts = new Set();
+    const candidateMap = new Map();
     let rawCount = 0;
     let settled = false;
 
@@ -233,7 +282,7 @@ export async function runWebRtcLeakTest(expectedPublicIp, lang = 'zh-CN') {
     try {
       pc = new RTCPeerConnection({ iceServers: STUN_SERVERS });
     } catch (err) {
-      resolve({ supported: false, error: err.message, publicIps: [], localIps: [], mdnsHosts: [], rawCount: 0 });
+      resolve({ supported: false, error: err.message, publicIps: [], localIps: [], mdnsHosts: [], candidates: [], rawCount: 0 });
       return;
     }
 
@@ -251,11 +300,12 @@ export async function runWebRtcLeakTest(expectedPublicIp, lang = 'zh-CN') {
         publicIps: [...publicIps],
         localIps: [...localIps],
         mdnsHosts: [...mdnsHosts],
+        candidates: [...candidateMap.values()],
         rawCount,
       });
     };
 
-    const timer = setTimeout(finish, 3200);
+    const timer = setTimeout(finish, 3600);
 
     pc.onicecandidate = (event) => {
       if (!event.candidate) {
@@ -265,6 +315,12 @@ export async function runWebRtcLeakTest(expectedPublicIp, lang = 'zh-CN') {
       }
       rawCount += 1;
       const cand = event.candidate.candidate || '';
+      const parsed = parseIceCandidateLine(cand);
+      if (parsed) {
+        const key = `${parsed.protocol}|${parsed.type}|${parsed.address}|${parsed.port}`;
+        if (!candidateMap.has(key)) candidateMap.set(key, parsed);
+      }
+
       const mdnsMatch = cand.match(/([a-f0-9-]+\.local)\b/i);
       if (mdnsMatch) mdnsHosts.add(mdnsMatch[1]);
 
@@ -302,13 +358,17 @@ export async function runWebRtcLeakTest(expectedPublicIp, lang = 'zh-CN') {
       supported: false,
       status: 'safe',
       label: lt(lang, 'rtcDisabled'),
+      expectedPublicIp: expectedPublicIp || null,
+      stunServers: STUN_SERVERS.map((s) => s.urls),
       publicIps: [],
       publicDetails: [],
       localIps: [],
       mdnsHosts: [],
+      candidates: [],
       leakedPublicIps: [],
       remediation: null,
       rawCount: 0,
+      testedAt: new Date().toISOString(),
     };
   }
 
@@ -328,6 +388,13 @@ export async function runWebRtcLeakTest(expectedPublicIp, lang = 'zh-CN') {
       };
     })
   );
+
+  const candidates = (rawResult.candidates || []).map((c) => ({
+    ...c,
+    isLeaked: Boolean(
+      c.scope === 'public' && expectedPublicIp && c.address.toLowerCase() !== expectedPublicIp.toLowerCase()
+    ),
+  }));
 
   const leakedDetails = publicDetails.filter((d) => d.isLeaked);
   const leakedPublicIps = leakedDetails.map((d) => d.ip);
@@ -360,23 +427,28 @@ export async function runWebRtcLeakTest(expectedPublicIp, lang = 'zh-CN') {
     supported: true,
     status,
     label,
+    expectedPublicIp: expectedPublicIp || null,
+    stunServers: STUN_SERVERS.map((s) => s.urls),
     publicIps: rawResult.publicIps,
     publicDetails,
     localIps: rawResult.localIps,
     mdnsHosts: rawResult.mdnsHosts,
+    candidates,
     leakedPublicIps,
     remediation,
     rawCount: rawResult.rawCount,
+    testedAt: new Date().toISOString(),
   };
 }
 
-export async function runDnsLeakTest(expectedCountryCode, expectedIp, lang = 'zh-CN') {
+export async function runDnsLeakTest(expectedCountryCode, expectedIp, lang = 'zh-CN', probeCount = 6) {
   const resolvers = new Map();
+  const ecsMap = new Map();
   const errors = [];
-  const probeCount = 5;
+  const totalProbes = Math.max(3, Math.min(16, Number(probeCount) || 6));
 
   // 32-hex randomized subdomains work over HTTPS with CORS: * (no mixed-content blocks on HTTPS domains)
-  const urls = Array.from({ length: probeCount }, () => `https://${randomHex(32)}.edns.ip-api.com/json`);
+  const urls = Array.from({ length: totalProbes }, () => `https://${randomHex(32)}.edns.ip-api.com/json`);
 
   let succeededProbes = 0;
 
@@ -395,6 +467,14 @@ export async function runDnsLeakTest(expectedCountryCode, expectedIp, lang = 'zh
             hits: (prev?.hits || 0) + 1,
           });
         }
+        if (data?.edns?.ip) {
+          const prevEcs = ecsMap.get(data.edns.ip);
+          ecsMap.set(data.edns.ip, {
+            ip: data.edns.ip,
+            geo: data.edns.geo || '',
+            hits: (prevEcs?.hits || 0) + 1,
+          });
+        }
       } catch (err) {
         errors.push(err.message);
       }
@@ -404,10 +484,18 @@ export async function runDnsLeakTest(expectedCountryCode, expectedIp, lang = 'zh
   const enriched = await Promise.all(
     [...resolvers.values()].map(async (item) => {
       const geo = await enrichIpQuick(item.ip, lang);
+      const brand = detectResolverBrand(geo?.isp, geo?.org, geo?.as);
       return geo
-        ? { ...item, country: geo.country, countryCode: geo.countryCode, city: geo.city, isp: geo.isp, org: geo.org, as: geo.as }
-        : item;
+        ? { ...item, country: geo.country, countryCode: geo.countryCode, city: geo.city, isp: geo.isp, org: geo.org, as: geo.as, brand }
+        : { ...item, brand: null };
     })
+  );
+
+  const ecsEntries = [...ecsMap.values()];
+  const hasEcsLeak = Boolean(
+    ecsEntries.length > 0 &&
+      expectedIp &&
+      ecsEntries.some((e) => !e.ip.startsWith(expectedIp.split('.').slice(0, 2).join('.')))
   );
 
   let status = 'safe';
@@ -442,10 +530,13 @@ export async function runDnsLeakTest(expectedCountryCode, expectedIp, lang = 'zh
     probeCount: urls.length,
     succeededProbes,
     resolvers: enriched,
+    ecsEntries,
+    hasEcsLeak,
     mismatchedCount: mismatched.length,
     expectedCountryCode,
     expectedIp,
     errors,
+    testedAt: new Date().toISOString(),
   };
 }
 

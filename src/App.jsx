@@ -10,8 +10,10 @@ import {
   Loader2,
   Lock,
   Moon,
+  Radio,
   RefreshCw,
   Search,
+  Server,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -20,6 +22,8 @@ import {
 import { useI18n } from './i18n/index.jsx';
 import OverviewTab from './components/OverviewTab.jsx';
 import LeakTab from './components/LeakTab.jsx';
+import WebRtcLeakTab from './components/WebRtcLeakTab.jsx';
+import DnsLeakTab from './components/DnsLeakTab.jsx';
 import ProxyTypeTab from './components/ProxyTypeTab.jsx';
 import AbuseAttackTab from './components/AbuseAttackTab.jsx';
 import BatchHistoryTab from './components/BatchHistoryTab.jsx';
@@ -75,6 +79,8 @@ export default function App() {
   });
 
   const [radarState, setRadarState] = useState({ running: false, items: [] });
+  const [webrtcRunning, setWebrtcRunning] = useState(false);
+  const [dnsRunning, setDnsRunning] = useState(false);
 
   const leakInitializedRef = useRef(false);
   const bootstrappedRef = useRef(false);
@@ -145,6 +151,53 @@ export default function App() {
       }));
     },
     [lang]
+  );
+
+  const rerunWebRtcOnly = useCallback(async () => {
+    setWebrtcRunning(true);
+    try {
+      const [selfRes, dualRes] = await Promise.all([
+        fetch(`/api/self?lang=${encodeURIComponent(lang)}`).then((r) => r.json()).catch(() => null),
+        runDualStackLeakTest(lang),
+      ]);
+      const latestSelfIp = selfRes?.ip || selfInfo?.ip || dualRes?.ipv4 || report?.ip || '';
+      if (selfRes?.ok) setSelfInfo(selfRes);
+      const webrtcRes = await runWebRtcLeakTest(latestSelfIp, lang);
+      setLeakState((prev) => ({
+        ...prev,
+        webrtc: webrtcRes,
+        dualStack: dualRes || prev.dualStack,
+        headers: selfRes?.headerInspection || prev.headers,
+        completedAt: new Date().toISOString(),
+      }));
+    } finally {
+      setWebrtcRunning(false);
+    }
+  }, [lang, report?.ip, selfInfo?.ip]);
+
+  const rerunDnsOnly = useCallback(
+    async (probeCount = 6) => {
+      setDnsRunning(true);
+      try {
+        const [selfRes, dualRes] = await Promise.all([
+          fetch(`/api/self?lang=${encodeURIComponent(lang)}`).then((r) => r.json()).catch(() => null),
+          runDualStackLeakTest(lang),
+        ]);
+        const latestSelfIp = selfRes?.ip || selfInfo?.ip || dualRes?.ipv4 || report?.ip || '';
+        if (selfRes?.ok) setSelfInfo(selfRes);
+        const expectedCc = selfGeo?.countryCode || dualRes?.v4Geo?.countryCode || report?.geo?.countryCode || null;
+        const dnsRes = await runDnsLeakTest(expectedCc, latestSelfIp, lang, probeCount);
+        setLeakState((prev) => ({
+          ...prev,
+          dns: dnsRes,
+          dualStack: dualRes || prev.dualStack,
+          completedAt: new Date().toISOString(),
+        }));
+      } finally {
+        setDnsRunning(false);
+      }
+    },
+    [lang, report?.geo?.countryCode, report?.ip, selfGeo?.countryCode, selfInfo?.ip]
   );
 
   const analyzeIp = useCallback(
@@ -259,7 +312,7 @@ export default function App() {
           <div style={{ minWidth: 0 }}>
             <div className="brand-title">
               IP Sentinel
-              <span className="tab-badge badge-info">v3.8</span>
+              <span className="tab-badge badge-info">v3.9</span>
             </div>
             <div className="brand-sub">{t('brandSub')}</div>
           </div>
@@ -371,6 +424,34 @@ export default function App() {
           {report && <span className={`tab-badge ${scoreBadge(report.purity.score)}`}>{t('scoreUnit', { score: report.purity.score })}</span>}
         </button>
 
+        <button type="button" className={`nav-tab ${activeTab === 'webrtc' ? 'active' : ''}`} onClick={() => setActiveTab('webrtc')}>
+          <Radio size={15} />
+          {t('tabWebrtc')}
+          {webrtcRunning || leakState.running ? (
+            <span className="tab-badge badge-info">{t('badgeProbing')}</span>
+          ) : leakState.webrtc?.status === 'leak' ? (
+            <span className="tab-badge badge-danger">{t('statusLeak')}</span>
+          ) : leakState.webrtc?.status === 'warn' ? (
+            <span className="tab-badge badge-warn">{t('statusWarn')}</span>
+          ) : leakState.webrtc ? (
+            <span className="tab-badge badge-ok">{t('badgeSafe')}</span>
+          ) : null}
+        </button>
+
+        <button type="button" className={`nav-tab ${activeTab === 'dns' ? 'active' : ''}`} onClick={() => setActiveTab('dns')}>
+          <Server size={15} />
+          {t('tabDns')}
+          {dnsRunning || leakState.running ? (
+            <span className="tab-badge badge-info">{t('badgeProbing')}</span>
+          ) : leakState.dns?.status === 'leak' ? (
+            <span className="tab-badge badge-danger">{t('statusLeak')}</span>
+          ) : leakState.dns?.status === 'warn' ? (
+            <span className="tab-badge badge-warn">{t('statusWarn')}</span>
+          ) : leakState.dns ? (
+            <span className="tab-badge badge-ok">{leakState.dns.resolvers?.length || 0} DNS</span>
+          ) : null}
+        </button>
+
         <button type="button" className={`nav-tab ${activeTab === 'leaks' ? 'active' : ''}`} onClick={() => setActiveTab('leaks')}>
           <ShieldAlert size={15} />
           {t('tabLeaks')}
@@ -424,7 +505,7 @@ export default function App() {
         </div>
       )}
 
-      {loading && !report && activeTab !== 'leaks' && activeTab !== 'batch' && (
+      {loading && !report && !['leaks', 'webrtc', 'dns', 'batch'].includes(activeTab) && (
         <div className="panel skeleton-banner" style={{ marginTop: 18 }}>
           <Loader2 size={30} className="spinner" color="var(--accent)" />
           <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text)' }}>{t('loadingTitle')}</div>
@@ -443,12 +524,46 @@ export default function App() {
         />
       )}
 
+      {activeTab === 'webrtc' && (
+        <WebRtcLeakTab
+          webrtc={leakState.webrtc}
+          dualStack={leakState.dualStack}
+          selfIp={selfInfo?.ip || leakState.dualStack?.ipv4 || report?.ip}
+          selfGeo={selfGeo || report?.geo}
+          running={webrtcRunning || leakState.running}
+          onRerun={rerunWebRtcOnly}
+          onSelectIp={(ip) => {
+            setQueryInput(ip);
+            setActiveTab('overview');
+            analyzeIp(ip, false);
+          }}
+        />
+      )}
+
+      {activeTab === 'dns' && (
+        <DnsLeakTab
+          dns={leakState.dns}
+          dualStack={leakState.dualStack}
+          selfIp={selfInfo?.ip || leakState.dualStack?.ipv4 || report?.ip}
+          selfGeo={selfGeo || report?.geo}
+          running={dnsRunning || leakState.running}
+          onRerun={rerunDnsOnly}
+          onSelectIp={(ip) => {
+            setQueryInput(ip);
+            setActiveTab('overview');
+            analyzeIp(ip, false);
+          }}
+        />
+      )}
+
       {activeTab === 'leaks' && (
         <LeakTab
           leakState={leakState}
           radarState={radarState}
           selfIp={selfInfo?.ip}
           isViewingSelf={isViewingSelf}
+          onOpenWebRtc={() => setActiveTab('webrtc')}
+          onOpenDns={() => setActiveTab('dns')}
           onRerun={() =>
             executeLeakSuite(selfInfo?.ip || report?.ip, selfGeo || report?.geo, selfInfo?.headerInspection, clockSkewMs, lang)
           }
@@ -484,7 +599,7 @@ export default function App() {
 
       <footer className="footer">
         <span>
-          IP Sentinel v3.8 · {t('footerNote')}
+          IP Sentinel v3.9 · {t('footerNote')}
         </span>
         <button type="button" onClick={() => setShowPrivacy(true)}>
           {t('privacyLink')}

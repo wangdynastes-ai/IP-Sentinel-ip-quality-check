@@ -243,6 +243,12 @@ export default function OverviewTab({ report, theme, onSelectIp }) {
                     : t('rpkiUnknown')}
               </span>
             )}
+            {report.whitelist?.isWhitelisted && (
+              <span className="tag tag-ok">
+                <CheckCircle2 size={13} />
+                {t('wlHeroBadge', { label: report.whitelist.primaryLabel || 'Verified' })}
+              </span>
+            )}
             {ipType.residentialSpoofed && <span className="tag tag-danger">{t('ptFakeResBadge')}</span>}
             {anonymity.isTor && <span className="tag tag-violet">{t('vTorYes')}</span>}
             {anonymity.isVpn && <span className="tag tag-warn">VPN{anonymity.vpnProvider ? ` · ${anonymity.vpnProvider}` : ''}</span>}

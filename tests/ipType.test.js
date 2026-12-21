@@ -305,3 +305,31 @@ test('Verified Official Crawlers (Googlebot, Bingbot, OpenAI GPTBot) are classif
   assert.equal(gbot.confidence, 99);
   assert.equal(gbot.ispStructure.code, 'verified_crawler');
 });
+
+test('Official CDN and Platform Whitelist feeds classify verified edges/platforms with 98% confidence', () => {
+  const fastlyEdge = classifyIpType({
+    ip: '151.101.1.69',
+    asn: 'AS54113',
+    orgText: 'Fastly',
+    ipApi: { hosting: true },
+    feedsRes: {
+      officialWhitelistInfra: [{ id: 'fastly', name: 'Fastly Official CDN', category: 'cdn', cidr: '151.101.0.0/16' }],
+    },
+  });
+  assert.equal(fastlyEdge.code, 'cdn');
+  assert.equal(fastlyEdge.isCdn, true);
+  assert.equal(fastlyEdge.isDatacenter, false);
+
+  const tgNode = classifyIpType({
+    ip: '149.154.167.50',
+    asn: 'AS62041',
+    orgText: 'Telegram Messenger Inc',
+    ipApi: { hosting: true },
+    feedsRes: {
+      officialWhitelistInfra: [{ id: 'telegram', name: 'Telegram Official Datacenters', category: 'platform', cidr: '149.154.160.0/20' }],
+    },
+  });
+  assert.equal(tgNode.code, 'platform');
+  assert.equal(tgNode.isPlatform, true);
+  assert.equal(tgNode.confidence, 98);
+});

@@ -1,5 +1,5 @@
-import { checkDnsbls, resolveDomainToIPs, reverseDns } from './doh.js';
-import { areExtendedFeedsWarm, areFeedsWarm, checkThreatFeeds } from './feeds.js';
+import { checkDnsbls, checkDnswl, resolveDomainToIPs, reverseDns } from './doh.js';
+import { areExtendedFeedsWarm, areFeedsWarm, areWave2AWarm, areWave2BWarm, checkThreatFeeds } from './feeds.js';
 import { bt, normalizeLang } from './i18n.js';
 import { isIP, isIPv4, isIPv6 } from './ipUtils.js';
 import {
@@ -748,11 +748,16 @@ export function classifyIpType({
   const ipcatVendor = feedsRes?.ipcatDc?.vendor || null;
   const verifiedCrawlerHit = Boolean(feedsRes?.verifiedCrawler?.listed);
   const verifiedCrawlerBot = feedsRes?.verifiedCrawler?.bot || null;
+  const officialInfraList = Array.isArray(feedsRes?.officialWhitelistInfra) ? feedsRes.officialWhitelistInfra : [];
+  const officialCdnMatch = officialInfraList.find((m) => m.category === 'cdn') || null;
+  const officialPlatformMatch = officialInfraList.find((m) => m.category === 'platform') || null;
 
   const knownPublicDns = KNOWN_PUBLIC_DNS_MAP[ipLower] || null;
   let vendor =
     knownPublicDns?.vendor ||
     verifiedCrawlerBot ||
+    officialCdnMatch?.name ||
+    officialPlatformMatch?.name ||
     (asn && PLATFORM_ASNS[asn]) ||
     (asn && CDN_ASNS[asn]) ||
     (asn && TRANSIT_WHOLESALE_ASNS[asn]) ||
@@ -791,7 +796,8 @@ export function classifyIpType({
     !isWarp &&
     !isVpsOrCloudAsn &&
     !hasGenericVpsPtrEarly &&
-    (Boolean(asn && CDN_ASNS[asn]) ||
+    (Boolean(officialCdnMatch) ||
+      Boolean(asn && CDN_ASNS[asn]) ||
       (shodanTags.includes('cdn') && !shodanTags.includes('cloud')) ||
       CDN_PTR_RE.test(ptr || ''));
 
@@ -808,8 +814,9 @@ export function classifyIpType({
     !isCdnFlag &&
     !isIcloudRelay &&
     !isGoogleFiber &&
-    Boolean(asn && PLATFORM_ASNS[asn]) &&
-    !/\b(google cloud|gcp|cloud)\b/i.test(`${orgText || ''} ${ipApi?.asname || ''}`);
+    (Boolean(officialPlatformMatch) ||
+      (Boolean(asn && PLATFORM_ASNS[asn]) &&
+        !/\b(google cloud|gcp|cloud)\b/i.test(`${orgText || ''} ${ipApi?.asname || ''}`)));
 
   const isEducation =
     peeringType === 'Educational/Research' ||
@@ -997,10 +1004,12 @@ export function classifyIpType({
     subType = 'first_party_platform';
     providerType = 'platform';
     label = '互联网平台 / 内容服务 (Platform / SaaS)';
-    usage = `${PLATFORM_ASNS[asn]} First-Party Infrastructure`;
-    vendor = PLATFORM_ASNS[asn];
-    confidence = 95;
-    signals.push(`First-party platform ASN: ${asn} (${PLATFORM_ASNS[asn]})`);
+    const platName = officialPlatformMatch?.name || (asn && PLATFORM_ASNS[asn]) || vendor || 'Platform';
+    usage = `${platName} First-Party Infrastructure`;
+    vendor = platName;
+    confidence = officialPlatformMatch ? 98 : 95;
+    if (officialPlatformMatch) signals.push(`Official Platform Whitelist: ${officialPlatformMatch.name} (${officialPlatformMatch.cidr})`);
+    if (asn && PLATFORM_ASNS[asn]) signals.push(`First-party platform ASN: ${asn} (${PLATFORM_ASNS[asn]})`);
     if (ptr) signals.push(`Platform PTR: ${ptr}`);
   } else if (isEducation) {
     code = 'education';
@@ -2058,7 +2067,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
     proxycheck: env.PROXYCHECK_API_KEY || '',
   };
 
-  const cacheKey = `${ip}|${lang}|v3.9`;
+  const cacheKey = `${ip}|${lang}|v3.9b`;
   if (!options.fresh && reportCache.has(cacheKey)) {
     const cached = reportCache.get(cacheKey);
     if (Date.now() - cached.ts < CACHE_TTL_MS) {
@@ -2079,8 +2088,13 @@ export async function analyzeTarget(rawTarget, options = {}) {
 
   const skippedRes = { ok: false, skipped: true, latencyMs: 0, data: null, error: 'skipped' };
   const feedsWarmAtStart = areFeedsWarm();
-  const extFeedsWarmAtStart = areExtendedFeedsWarm();
-  const includeExtendedFeeds = !isEdge || feedsWarmAtStart || extFeedsWarmAtStart;
+  const wave2AWarmAtStart = areWave2AWarm();
+  const wave2BWarmAtStart = areWave2BWarm();
+  // Progressive CF Workers Free subrequest budget:
+  // Cold: Wave 1 (19) + 28 = 47 < 50; Warm1: Wave 2A (19) + 28 = 47 < 50; Warm2A: Wave 2B (15) + 28 = 43 < 50;
+  // On browser visit, /api/self pre-warms Wave 2A + 2B in its own 50-subrequest budget so ALL 53 feeds are ready immediately!
+  const includeWave2A = !isEdge || feedsWarmAtStart || wave2AWarmAtStart;
+  const includeWave2B = !isEdge || (feedsWarmAtStart && wave2AWarmAtStart) || wave2BWarmAtStart;
 
   // Chain RPKI + PeeringDB ASN network-type lookup, and conditionally run RIPEstat BGP Topology profiling for unknown ASNs
   const ripeNetAndRpkiPromise = fetchRipeNetworkInfo(ip).then(async (netRes) => {
@@ -2093,12 +2107,10 @@ export async function analyzeTarget(rawTarget, options = {}) {
           : Promise.resolve({ ok: false, skipped: true, latencyMs: 0, data: null, error: 'No BGP prefix' }),
         fetchPeeringDbAsn(originAsn),
       ]);
-      // Only fetch RIPEstat BGP ASN topology when ASN is NOT in our known catalog AND not found in PeeringDB.
-      // On Cloudflare Workers Free (50 subrequest cap), wait until both Wave 1 & Wave 2 feeds are warm so requests never exceed 50 subrequests.
       const shouldProfileTopology =
         !isKnownCatalogAsn(originAsn) &&
         !peeringRes?.data?.found &&
-        (!isEdge || (feedsWarmAtStart && extFeedsWarmAtStart));
+        (!isEdge || (feedsWarmAtStart && wave2AWarmAtStart && wave2BWarmAtStart));
       const topoRes = shouldProfileTopology
         ? await fetchRipeAsnTopology(originAsn)
         : { ok: false, skipped: true, latencyMs: 0, data: null, error: 'skipped' };
@@ -2112,7 +2124,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
     };
   });
 
-  // Launch parallel probes (on Cloudflare Workers edge, swap ipLoc for ipQuery to stay safely under 50-subrequest budget)
+  // Launch parallel probes (on Cloudflare Workers edge, stays strictly under 50-subrequest budget)
   const [
     ipApiRes,
     ipSbRes,
@@ -2131,6 +2143,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
     ripeWhoisRes,
     rdnsRes,
     dnsblRes,
+    dnswlRes,
     feedsRes,
     abuseIpdbRes,
     ipqsRes,
@@ -2153,7 +2166,8 @@ export async function analyzeTarget(rawTarget, options = {}) {
     fetchRipeWhois(ip),
     reverseDns(ip),
     checkDnsbls(ip, { skipTxt: Boolean(options.skipDnsblTxt) }),
-    checkThreatFeeds(ip, { includeExtended: includeExtendedFeeds }),
+    checkDnswl(ip),
+    checkThreatFeeds(ip, { includeWave2A, includeWave2B }),
     fetchAbuseIPDB(ip, keys.abuseipdb),
     fetchIPQS(ip, keys.ipqs),
     fetchVirusTotal(ip, keys.virustotal),
@@ -2344,10 +2358,14 @@ export async function analyzeTarget(rawTarget, options = {}) {
     Boolean(feedsRes.threatviewListed) ||
     Boolean(feedsRes.binaryDefenseListed) ||
     Boolean(feedsRes.bruteforceBlockerListed) ||
+    Boolean(feedsRes.cybercrimeListed) ||
     Boolean(feedsRes.spamhausDrop?.listed) ||
     Boolean(feedsRes.fireholL1?.listed) ||
     Boolean(feedsRes.fireholL2?.listed) ||
     Boolean(feedsRes.fireholL3?.listed) ||
+    Boolean(feedsRes.fireholWebserver?.listed) ||
+    Boolean(feedsRes.fireholWebclient?.listed) ||
+    Boolean(feedsRes.dshieldTop20?.listed) ||
     attackDnsblHits.length > 0 ||
     sansAttacks > 0 ||
     sansCount > 0 ||
@@ -2357,6 +2375,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
   const isAbuser =
     abuseDnsblHits.length > 0 ||
     sfsAppears ||
+    Boolean(feedsRes.fireholAbusers30d?.listed) ||
     Boolean(feedsRes.stopforumspam30dListed) ||
     Boolean(feedsRes.cleantalk30dListed) ||
     Boolean(feedsRes.botScout30dListed) ||
@@ -2364,13 +2383,66 @@ export async function analyzeTarget(rawTarget, options = {}) {
     Boolean(ipqs?.recent_abuse) ||
     Number(proxyCheck?.risk || 0) >= 66;
 
+  // Authoritative Whitelist / Trust-List Synthesis (DNSWL.org + Official CDN/Platform/Crawler/Public DNS)
+  const whitelistMatches = [];
+  if (KNOWN_PUBLIC_DNS_MAP[ip.toLowerCase()]) {
+    whitelistMatches.push({
+      source: 'Verified Public DNS Registry',
+      category: 'public_dns',
+      detail: KNOWN_PUBLIC_DNS_MAP[ip.toLowerCase()].vendor,
+      trust: 'high',
+    });
+  }
+  if (feedsRes.verifiedCrawler?.listed) {
+    whitelistMatches.push({
+      source: 'Official Search / AI Crawler Whitelist',
+      category: 'crawler',
+      detail: `${feedsRes.verifiedCrawler.bot} (${feedsRes.verifiedCrawler.cidr})`,
+      trust: 'high',
+    });
+  }
+  for (const inf of feedsRes.officialWhitelistInfra || []) {
+    whitelistMatches.push({
+      source: inf.category === 'cdn' ? 'Official CDN Edge Whitelist' : 'Official Platform Whitelist',
+      category: inf.category,
+      detail: `${inf.name} (${inf.cidr})`,
+      trust: 'high',
+    });
+  }
+  if (dnswlRes?.listed) {
+    whitelistMatches.push({
+      source: 'DNSWL.org (list.dnswl.org)',
+      category: 'dnswl',
+      detail: `${dnswlRes.categoryLabel} · ${dnswlRes.trustLabel} (${dnswlRes.rawCode})`,
+      trust: dnswlRes.trustLevel >= 2 ? 'high' : dnswlRes.trustLevel === 1 ? 'medium' : 'listed',
+    });
+  }
+  const whitelistObj = {
+    isWhitelisted: whitelistMatches.length > 0,
+    matchCount: whitelistMatches.length,
+    trustLevel: whitelistMatches.some((m) => m.trust === 'high')
+      ? 'high'
+      : whitelistMatches.some((m) => m.trust === 'medium')
+        ? 'medium'
+        : whitelistMatches.length > 0
+          ? 'listed'
+          : 'none',
+    primaryLabel: whitelistMatches[0]?.detail || null,
+    dnswl: dnswlRes,
+    matches: whitelistMatches,
+  };
+
   const attackEvidence = [];
   if (feedsRes.spamhausDrop?.listed) attackEvidence.push(`Spamhaus DROP (${feedsRes.spamhausDrop.cidr} ${feedsRes.spamhausDrop.sbl || ''})`);
   if (feedsRes.fireholL1?.listed) attackEvidence.push(`FireHOL L1 (${feedsRes.fireholL1.cidr})`);
   if (feedsRes.fireholL2?.listed) attackEvidence.push(`FireHOL L2 (${feedsRes.fireholL2.cidr})`);
   if (feedsRes.fireholL3?.listed) attackEvidence.push(`FireHOL L3 30d (${feedsRes.fireholL3.cidr})`);
+  if (feedsRes.fireholWebserver?.listed) attackEvidence.push(`FireHOL Webserver Attack (${feedsRes.fireholWebserver.cidr})`);
+  if (feedsRes.fireholWebclient?.listed) attackEvidence.push(`FireHOL Webclient Malware (${feedsRes.fireholWebclient.cidr})`);
+  if (feedsRes.dshieldTop20?.listed) attackEvidence.push(`SANS DShield Top 20 Attacking Subnet (${feedsRes.dshieldTop20.cidr})`);
   if (feedsRes.feodoBotnetC2) attackEvidence.push('abuse.ch Feodo Botnet C2');
-  if (feedsRes.abuseipdbS100Listed) attackEvidence.push('AbuseIPDB 100%-Confidence 7d Community Blocklist');
+  if (feedsRes.cybercrimeListed) attackEvidence.push('Cybercrime Tracker Malware / C2');
+  if (feedsRes.abuseipdbS100Listed) attackEvidence.push('AbuseIPDB 100%-Confidence 30d Community Blocklist');
   if (feedsRes.threatviewListed) attackEvidence.push('ThreatView High-Confidence Threat Feed');
   if (feedsRes.binaryDefenseListed) attackEvidence.push('BinaryDefense Artillery Banlist');
   if (feedsRes.bruteforceBlockerListed) attackEvidence.push('BruteForceBlocker SSH Attacker List');
@@ -2388,6 +2460,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
   const abuseEvidence = [];
   if (abuseDnsblHits.length > 0) abuseEvidence.push(`Abuse DNSBL: ${abuseDnsblHits.map((h) => h.name).join(', ')}`);
   if (sfsAppears) abuseEvidence.push(`StopForumSpam: ${sfsFrequency} reports (${sfsConfidence.toFixed(1)}%)`);
+  if (feedsRes.fireholAbusers30d?.listed) abuseEvidence.push(`FireHOL Abusers 30d (${feedsRes.fireholAbusers30d.cidr})`);
   if (feedsRes.stopforumspam30dListed && !sfsAppears) abuseEvidence.push('StopForumSpam 30d Bulk Spammer List');
   if (feedsRes.cleantalk30dListed) abuseEvidence.push('CleanTalk 30d Spam & Bot Abuse List');
   if (feedsRes.botScout30dListed) abuseEvidence.push('BotScout 30d Automated Spam-Bot List');
@@ -2489,8 +2562,18 @@ export async function analyzeTarget(rawTarget, options = {}) {
   if (feedsRes.fireholL3?.listed && !feedsRes.spamhausDrop?.listed && !feedsRes.fireholL1?.listed && !feedsRes.fireholL2?.listed) {
     deductAttackFeed(18, bt(lang, 'f_firehol3_l'), bt(lang, 'f_firehol3_d', { cidr: feedsRes.fireholL3.cidr }));
   }
+  if (feedsRes.fireholWebserver?.listed || feedsRes.fireholWebclient?.listed) {
+    const webCidr = feedsRes.fireholWebserver?.cidr || feedsRes.fireholWebclient?.cidr;
+    deductAttackFeed(18, bt(lang, 'f_fh_web_l'), bt(lang, 'f_fh_web_d', { cidr: webCidr }));
+  }
+  if (feedsRes.dshieldTop20?.listed) {
+    deductAttackFeed(24, bt(lang, 'f_dshield_l'), bt(lang, 'f_dshield_d', { cidr: feedsRes.dshieldTop20.cidr }));
+  }
   if (feedsRes.feodoBotnetC2) {
     deductAttackFeed(40, bt(lang, 'f_feodo_l'), bt(lang, 'f_feodo_d'));
+  }
+  if (feedsRes.cybercrimeListed) {
+    deductAttackFeed(24, bt(lang, 'f_cybercrime_l'), bt(lang, 'f_cybercrime_d'));
   }
   if (feedsRes.abuseipdbS100Listed && abuseIpdbScore < 50) {
     deductAttackFeed(28, bt(lang, 'f_abuseipdb_comm_l'), bt(lang, 'f_abuseipdb_comm_d'));
@@ -2555,6 +2638,9 @@ export async function analyzeTarget(rawTarget, options = {}) {
   }
   if (feedsRes.botScout30dListed) {
     deduct(12, bt(lang, 'f_botscout_l'), 'abuse', bt(lang, 'f_botscout_d'));
+  }
+  if (feedsRes.fireholAbusers30d?.listed && !sfsAppears && !feedsRes.stopforumspam30dListed && !feedsRes.cleantalk30dListed) {
+    deduct(14, bt(lang, 'f_fh_abusers_l'), 'abuse', bt(lang, 'f_fh_abusers_d', { cidr: feedsRes.fireholAbusers30d.cidr }));
   }
 
   if (cves.length > 0) {
@@ -2720,15 +2806,23 @@ export async function analyzeTarget(rawTarget, options = {}) {
       error: null,
     },
     {
+      id: 'dnswl',
+      name: 'DNSWL.org Whitelist',
+      ok: dnswlRes?.status !== 'query_error' && dnswlRes?.status !== 'timeout',
+      latencyMs: dnswlRes?.latencyMs || 0,
+      error: dnswlRes?.status === 'query_error' || dnswlRes?.status === 'timeout' ? dnswlRes.reason : null,
+      skipped: dnswlRes?.status === 'skipped',
+    },
+    {
       id: 'feeds',
       name:
         lang === 'en'
-          ? '27 Threat / VPN / DC / IPv6 / Crawler DBs'
+          ? '32 Blacklist + 13 Whitelist DBs'
           : lang === 'ja'
-            ? '27大 脅威・VPN・DC・IPv6・ボット DB'
+            ? '32黒・13白 リアルタイム DB'
             : lang === 'zh-TW'
-              ? '27大威脅 / VPN / 機房 / IPv6 / 爬蟲庫'
-              : '27大威胁 / VPN / 机房 / IPv6 / 爬虫库',
+              ? '32 黑名單 + 13 官方白名單庫'
+              : '32 黑名单 + 13 官方白名单库',
       ok: true,
       latencyMs: 0,
       error: null,
@@ -2766,6 +2860,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
     purity: purityObj,
     anonymity: anonymityObj,
     abuse: abuseObj,
+    whitelist: whitelistObj,
     subnetContamination: localizedSubnet,
     scenarios,
     recommendations,
@@ -2834,6 +2929,7 @@ function buildSpecialIpReport(ip, specialLabel, resolvedFrom, allResolvedIps) {
       attackEvidence: [],
       abuseEvidence: [],
     },
+    whitelist: { isWhitelisted: false, matchCount: 0, trustLevel: 'none', primaryLabel: null, dnswl: null, matches: [] },
     subnetContamination: { supported: false, cidr24: null, pollutedNeighbors: 0, torNeighbors: 0, attackNeighbors: 0, sampleNeighbors: [], level: 'clean', label: 'Private IP', detail: specialLabel },
     scenarios: [],
     recommendations: [{ severity: 'info', title: specialLabel, detail: specialLabel }],

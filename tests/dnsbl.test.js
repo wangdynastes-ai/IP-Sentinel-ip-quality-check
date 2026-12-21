@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import {
   DNSBL_ZONES,
   checkDnsbls,
+  checkDnswl,
   dohQueryDetailed,
   interpretDnsblCodes,
   interpretDnsblResponse,
+  interpretDnswlResponse,
 } from '../server/services/doh.js';
 
 const spfblZone = DNSBL_ZONES.find((z) => z.zone === 'dnsbl.spfbl.net');
@@ -224,4 +226,32 @@ test('dohQueryDetailed separates HTTP query failure from AbortError timeout', as
   assert.equal(timeoutFail.ok, false);
   assert.equal(timeoutFail.errorType, 'timeout');
   assert.equal(timeoutFail.dnsStatus, 'TIMEOUT');
+});
+
+test('interpretDnswlResponse parses DNSWL.org categories/trust levels and rejects 127.0.0.255 rate-limit codes', () => {
+  const googleMail = interpretDnswlResponse({
+    dohData: { Status: 0, Answer: [{ type: 1, data: '127.0.5.0' }] },
+  });
+  assert.equal(googleMail.listed, true);
+  assert.equal(googleMail.status, 'whitelisted');
+  assert.equal(googleMail.categoryCode, 5);
+  assert.equal(googleMail.trustLevel, 0);
+  assert.match(googleMail.categoryLabel, /ISP/);
+
+  const highTrustBank = interpretDnswlResponse({
+    dohData: { Status: 0, Answer: [{ type: 1, data: '127.0.2.3' }] },
+  });
+  assert.equal(highTrustBank.listed, true);
+  assert.equal(highTrustBank.trustLevel, 3);
+  assert.equal(highTrustBank.trustLabel, 'High Trust');
+
+  const blocked = interpretDnswlResponse({
+    dohData: { Status: 0, Answer: [{ type: 1, data: '127.0.0.255' }] },
+  });
+  assert.equal(blocked.listed, false);
+  assert.equal(blocked.status, 'query_error');
+
+  const notListed = interpretDnswlResponse({ dohData: { Status: 3 } });
+  assert.equal(notListed.listed, false);
+  assert.equal(notListed.status, 'not_listed');
 });

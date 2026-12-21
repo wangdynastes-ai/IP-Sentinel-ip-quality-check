@@ -37,6 +37,8 @@ export default function LeakTab({
   onRerunRadar,
   selfIp,
   isViewingSelf,
+  onOpenWebRtc,
+  onOpenDns,
 }) {
   const { t } = useI18n();
   const { running, webrtc, dns, dualStack, timezone, headers, fingerprint, completedAt } = leakState;
@@ -173,7 +175,14 @@ export default function LeakTab({
               <Radio size={17} color="var(--accent)" />
               {t('leakCardWebrtc')}
             </h4>
-            {webrtc ? <StatusBadge status={webrtc.status} t={t} /> : <span className="tab-badge badge-neutral">{t('badgeProbing')}</span>}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              {webrtc ? <StatusBadge status={webrtc.status} t={t} /> : <span className="tab-badge badge-neutral">{t('badgeProbing')}</span>}
+              {onOpenWebRtc && (
+                <button type="button" className="pill-btn" onClick={onOpenWebRtc}>
+                  {t('openStandalone')}
+                </button>
+              )}
+            </div>
           </div>
           <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>{webrtc?.label || '...'}</p>
           {webrtc && (
@@ -228,7 +237,14 @@ export default function LeakTab({
               <Server size={17} color="var(--accent)" />
               {t('leakCardDns')}
             </h4>
-            {dns ? <StatusBadge status={dns.status} t={t} /> : <span className="tab-badge badge-neutral">{t('badgeProbing')}</span>}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              {dns ? <StatusBadge status={dns.status} t={t} /> : <span className="tab-badge badge-neutral">{t('badgeProbing')}</span>}
+              {onOpenDns && (
+                <button type="button" className="pill-btn" onClick={onOpenDns}>
+                  {t('openStandalone')}
+                </button>
+              )}
+            </div>
           </div>
           <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>{dns?.label || '...'}</p>
           {dns && (
