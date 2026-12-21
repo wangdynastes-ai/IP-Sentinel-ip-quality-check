@@ -1,5 +1,5 @@
-import { checkDnsbls, checkDnswl, resolveDomainToIPs, reverseDns } from './doh.js';
-import { areExtendedFeedsWarm, areFeedsWarm, areWave2AWarm, areWave2BWarm, checkThreatFeeds } from './feeds.js';
+import { checkDnsbls, checkDnswl, checkMailspikeWl, resolveDomainToIPs, reverseDns } from './doh.js';
+import { areFeedsWarm, areWave2AWarm, areWave2BWarm, areWave2CWarm, checkThreatFeeds } from './feeds.js';
 import { bt, normalizeLang } from './i18n.js';
 import { isIP, isIPv4, isIPv6 } from './ipUtils.js';
 import {
@@ -746,11 +746,17 @@ export function classifyIpType({
 
   const ipcatDcHit = Boolean(feedsRes?.ipcatDc?.listed);
   const ipcatVendor = feedsRes?.ipcatDc?.vendor || null;
+  const officialCloudHit = Boolean(feedsRes?.officialCloud?.listed);
+  const officialCloudProvider = feedsRes?.officialCloud?.provider || null;
+  const officialCloudRegion = feedsRes?.officialCloud?.region || null;
   const verifiedCrawlerHit = Boolean(feedsRes?.verifiedCrawler?.listed);
   const verifiedCrawlerBot = feedsRes?.verifiedCrawler?.bot || null;
   const officialInfraList = Array.isArray(feedsRes?.officialWhitelistInfra) ? feedsRes.officialWhitelistInfra : [];
   const officialCdnMatch = officialInfraList.find((m) => m.category === 'cdn') || null;
-  const officialPlatformMatch = officialInfraList.find((m) => m.category === 'platform') || null;
+  const officialPlatformMatch =
+    officialInfraList.find((m) => m.category === 'platform') ||
+    officialInfraList.find((m) => m.category === 'monitoring') ||
+    null;
 
   const knownPublicDns = KNOWN_PUBLIC_DNS_MAP[ipLower] || null;
   let vendor =
@@ -761,6 +767,7 @@ export function classifyIpType({
     (asn && PLATFORM_ASNS[asn]) ||
     (asn && CDN_ASNS[asn]) ||
     (asn && TRANSIT_WHOLESALE_ASNS[asn]) ||
+    officialCloudProvider ||
     detectKnownVendor(operatorText, asn) ||
     ipcatVendor;
 
@@ -856,6 +863,7 @@ export function classifyIpType({
       isIcloudRelay ||
       x4bnetDcHit ||
       ipcatDcHit ||
+      officialCloudHit ||
       topoSuspiciousHosting ||
       (ipQueryDc && !asnVerifiedResidential && !peeringVerifiedResidential && !isKnownTransitAsn) ||
       Boolean(ipApi?.hosting) ||
@@ -1054,12 +1062,23 @@ export function classifyIpType({
     } else {
       subType = 'cloud_vps';
       label = '机房 / 云主机 (Datacenter / Cloud)';
-      usage = 'Cloud / VPS / Hosting';
+      usage = officialCloudHit
+        ? `${officialCloudProvider}${officialCloudRegion ? ` · Region ${officialCloudRegion}` : ''}`
+        : 'Cloud / VPS / Hosting';
     }
     confidence =
-      isWarp || isIcloudRelay || x4bnetDcHit || ipcatDcHit || ipQueryDc || ipApi?.hosting || hasIdcMarker || isVpsOrCloudAsn ? 95 : 88;
+      officialCloudHit
+        ? 98
+        : isWarp || isIcloudRelay || x4bnetDcHit || ipcatDcHit || ipQueryDc || ipApi?.hosting || hasIdcMarker || isVpsOrCloudAsn
+          ? 95
+          : 88;
     if (isWarp) signals.push('Cloudflare WARP egress IP range');
     if (isIcloudRelay) signals.push('Apple iCloud Private Relay marker');
+    if (officialCloudHit) {
+      signals.push(
+        `Official Public Cloud Registry: ${officialCloudProvider}${officialCloudRegion ? ` (${officialCloudRegion})` : ''} [${feedsRes.officialCloud.cidr}]`
+      );
+    }
     if (x4bnetDcHit) signals.push(`Global Datacenter/VPN CIDR (${feedsRes.x4bnetDc.cidr})`);
     if (ipcatDcHit) signals.push(`IPcat Named Datacenter (${ipcatVendor}: ${feedsRes.ipcatDc.range})`);
     if (topoSuspiciousHosting) signals.push(`Unknown stub ASN routed via proxy-heavy upstream(s): ${topoProxyUpstreams.join(', ')}`);
@@ -1138,6 +1157,7 @@ export function classifyIpType({
     isIcloudRelay ||
     x4bnetDcHit ||
     ipcatDcHit ||
+    officialCloudHit ||
     topoSuspiciousHosting ||
     isTransitFlag ||
     peeringType === 'Content' ||
@@ -1264,6 +1284,7 @@ export function classifyIpType({
     usage,
     confidence,
     vendor,
+    cloudRegion: officialCloudRegion || null,
     residentialSpoofed,
     residentialSpoofReason,
     residentialClaims,
@@ -1338,9 +1359,12 @@ export function evaluateAnonymity({
   const x4bnetHit = Boolean(feedsRes?.x4bnetVpn?.listed);
   const x4bnetDcHit = Boolean(feedsRes?.x4bnetDc?.listed);
   const ipcatDcHit = Boolean(feedsRes?.ipcatDc?.listed);
+  const officialCloudHit = Boolean(feedsRes?.officialCloud?.listed);
   const mullvadHit = Boolean(feedsRes?.mullvadVpn?.listed);
   const nordVpnHit = Boolean(feedsRes?.nordVpn?.listed);
   const ivpnHit = Boolean(feedsRes?.ivpn?.listed);
+  const riseupVpnHit = Boolean(feedsRes?.riseupVpn?.listed);
+  const tailscaleDerpHit = Boolean(feedsRes?.tailscaleDerp?.listed);
   const openProxyHit = Boolean(feedsRes?.openProxy?.listed);
   const freeIpProxyHit = Boolean(freeIp?.isProxy);
   const ipQueryVpn = !isInfraExempt && Boolean(ipQuery?.risk?.is_vpn);
@@ -1387,6 +1411,8 @@ export function evaluateAnonymity({
     mullvadHit ||
     nordVpnHit ||
     ivpnHit ||
+    riseupVpnHit ||
+    tailscaleDerpHit ||
     x4bnetHit ||
     ipQueryVpn ||
     Boolean(commercialVpnAsnName) ||
@@ -1471,6 +1497,7 @@ export function evaluateAnonymity({
       ipType.residentialSpoofed ||
       x4bnetDcHit ||
       ipcatDcHit ||
+      officialCloudHit ||
       topoIsSuspiciousStub
   );
 
@@ -1503,6 +1530,10 @@ export function evaluateAnonymity({
       if (ipcatDcHit && !ipApi?.hosting && !x4bnetDcHit) {
         tunnelScore += 18;
         tunnelReasons.push(`Unlisted stealth hosting hit IPcat Datacenter (${feedsRes.ipcatDc.vendor})`);
+      }
+      if (officialCloudHit && !ipApi?.hosting && !x4bnetDcHit && !ipcatDcHit) {
+        tunnelScore += 18;
+        tunnelReasons.push(`Unlisted cloud host hit Official ${feedsRes.officialCloud.provider} Registry (${feedsRes.officialCloud.cidr})`);
       }
       if (topoProfile === 'fragmented_stub') {
         tunnelScore += 22;
@@ -1655,6 +1686,8 @@ export function evaluateAnonymity({
     (mullvadHit ? `Mullvad VPN (${feedsRes.mullvadVpn.hostname || feedsRes.mullvadVpn.provider})` : null) ||
     (nordVpnHit ? `NordVPN (${feedsRes.nordVpn.hostname || 'exit'})` : null) ||
     (ivpnHit ? `IVPN (${feedsRes.ivpn.hostname || 'exit'})` : null) ||
+    (riseupVpnHit ? `Riseup VPN (${feedsRes.riseupVpn.hostname || feedsRes.riseupVpn.location || 'gateway'})` : null) ||
+    (tailscaleDerpHit ? `Tailscale DERP Relay (${feedsRes.tailscaleDerp.regionName || feedsRes.tailscaleDerp.hostname || 'relay'})` : null) ||
     (isWarp ? 'Cloudflare WARP' : null) ||
     (isIcloudRelay ? 'Apple iCloud Private Relay' : null) ||
     proxyCheck?.operator?.name ||
@@ -1664,7 +1697,7 @@ export function evaluateAnonymity({
     (isVpn && !isTor ? proxyCheck?.provider || org : null);
 
   let confidence = 0;
-  if (feedsRes?.torExitListed || mullvadHit || nordVpnHit || ivpnHit || openProxyHit) confidence = 99;
+  if (feedsRes?.torExitListed || mullvadHit || nordVpnHit || ivpnHit || riseupVpnHit || tailscaleDerpHit || openProxyHit) confidence = 99;
   else if (torRelayHit) confidence = 97;
   else if (isTor || isWarp || isIcloudRelay || (x4bnetHit && isVpn) || commercialVpnAsnName) confidence = 96;
   else if (vpnSubnetConfirmed || resProxyFarmConfirmed) confidence = 90;
@@ -1694,6 +1727,8 @@ export function evaluateAnonymity({
     mullvadHit ||
     nordVpnHit ||
     ivpnHit ||
+    riseupVpnHit ||
+    tailscaleDerpHit ||
     openProxyHit ||
     isWarp ||
     isIcloudRelay ||
@@ -1718,6 +1753,8 @@ export function evaluateAnonymity({
   if (mullvadHit) evidence.push(`Mullvad VPN Official Relay (${feedsRes.mullvadVpn.hostname || 'exit'})`);
   if (nordVpnHit) evidence.push(`NordVPN Official Server (${feedsRes.nordVpn.hostname || 'exit'})`);
   if (ivpnHit) evidence.push(`IVPN Official Relay (${feedsRes.ivpn.hostname || 'exit'})`);
+  if (riseupVpnHit) evidence.push(`Riseup VPN Official Gateway (${feedsRes.riseupVpn.hostname || feedsRes.riseupVpn.location || 'exit'})`);
+  if (tailscaleDerpHit) evidence.push(`Tailscale Official DERP Relay (${feedsRes.tailscaleDerp.hostname || ''} · ${feedsRes.tailscaleDerp.regionName || 'DERP'})`);
   if (isWarp) evidence.push('Cloudflare WARP egress range (104.28.0.0/16 · 2a09:bac0::/29)');
   if (isIcloudRelay) evidence.push('Apple iCloud Private Relay');
   if (x4bnetHit) evidence.push(`X4BNet Commercial VPN CIDR (${feedsRes.x4bnetVpn.cidr})`);
@@ -1782,12 +1819,15 @@ export function evaluateAnonymity({
     x4bnetVpn: feedsRes?.x4bnetVpn || { listed: false, cidr: null },
     x4bnetDc: feedsRes?.x4bnetDc || { listed: false, cidr: null },
     ipcatDc: feedsRes?.ipcatDc || { listed: false, vendor: null, range: null },
+    officialCloud: feedsRes?.officialCloud || { listed: false, provider: null, region: null, cidr: null },
     mullvadVpn: feedsRes?.mullvadVpn || { listed: false, hostname: null, provider: null, type: null, city: null },
     nordVpn: feedsRes?.nordVpn || { listed: false, hostname: null, provider: null },
     ivpn: feedsRes?.ivpn || { listed: false, hostname: null, provider: null, type: null, city: null },
+    riseupVpn: feedsRes?.riseupVpn || { listed: false, hostname: null, provider: null, location: null },
+    tailscaleDerp: feedsRes?.tailscaleDerp || { listed: false, hostname: null, provider: null, regionCode: null, regionName: null },
     openProxy: feedsRes?.openProxy || { listed: false, protocol: null, port: null, source: null },
     evidence,
-    _flags: { mullvadHit, nordVpnHit, ivpnHit, x4bnetHit, openProxyHit, pcRisk, pcTypeLower },
+    _flags: { mullvadHit, nordVpnHit, ivpnHit, riseupVpnHit, tailscaleDerpHit, x4bnetHit, openProxyHit, pcRisk, pcTypeLower },
   };
 }
 
@@ -2067,7 +2107,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
     proxycheck: env.PROXYCHECK_API_KEY || '',
   };
 
-  const cacheKey = `${ip}|${lang}|v3.9b`;
+  const cacheKey = `${ip}|${lang}|v4.0`;
   if (!options.fresh && reportCache.has(cacheKey)) {
     const cached = reportCache.get(cacheKey);
     if (Date.now() - cached.ts < CACHE_TTL_MS) {
@@ -2090,11 +2130,13 @@ export async function analyzeTarget(rawTarget, options = {}) {
   const feedsWarmAtStart = areFeedsWarm();
   const wave2AWarmAtStart = areWave2AWarm();
   const wave2BWarmAtStart = areWave2BWarm();
-  // Progressive CF Workers Free subrequest budget:
-  // Cold: Wave 1 (19) + 28 = 47 < 50; Warm1: Wave 2A (19) + 28 = 47 < 50; Warm2A: Wave 2B (15) + 28 = 43 < 50;
-  // On browser visit, /api/self pre-warms Wave 2A + 2B in its own 50-subrequest budget so ALL 53 feeds are ready immediately!
-  const includeWave2A = !isEdge || feedsWarmAtStart || wave2AWarmAtStart;
-  const includeWave2B = !isEdge || (feedsWarmAtStart && wave2AWarmAtStart) || wave2BWarmAtStart;
+  const wave2CWarmAtStart = areWave2CWarm();
+  // Progressive 4-Wave CF Workers Free 50-subrequest budget (29 fixed non-feed subrequests):
+  // Cold: Wave 1 (18) + 29 = 47 <= 50; Direct headless fallback hydrates at most ONE cold Wave-2 bucket (<= 18 + 29 = 47).
+  // On browser visit, /api/self pre-warms ALL 3 Wave-2 buckets (49 fetches, 0 redirects) in its own 50-subrequest budget!
+  const includeWave2A = !isEdge || wave2AWarmAtStart || feedsWarmAtStart;
+  const includeWave2B = !isEdge || wave2BWarmAtStart || (feedsWarmAtStart && wave2AWarmAtStart);
+  const includeWave2C = !isEdge || wave2CWarmAtStart || (feedsWarmAtStart && wave2AWarmAtStart && wave2BWarmAtStart);
 
   // Chain RPKI + PeeringDB ASN network-type lookup, and conditionally run RIPEstat BGP Topology profiling for unknown ASNs
   const ripeNetAndRpkiPromise = fetchRipeNetworkInfo(ip).then(async (netRes) => {
@@ -2110,7 +2152,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
       const shouldProfileTopology =
         !isKnownCatalogAsn(originAsn) &&
         !peeringRes?.data?.found &&
-        (!isEdge || (feedsWarmAtStart && wave2AWarmAtStart && wave2BWarmAtStart));
+        (!isEdge || (feedsWarmAtStart && wave2AWarmAtStart && wave2BWarmAtStart && wave2CWarmAtStart));
       const topoRes = shouldProfileTopology
         ? await fetchRipeAsnTopology(originAsn)
         : { ok: false, skipped: true, latencyMs: 0, data: null, error: 'skipped' };
@@ -2144,6 +2186,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
     rdnsRes,
     dnsblRes,
     dnswlRes,
+    mailspikeWlRes,
     feedsRes,
     abuseIpdbRes,
     ipqsRes,
@@ -2167,7 +2210,8 @@ export async function analyzeTarget(rawTarget, options = {}) {
     reverseDns(ip),
     checkDnsbls(ip, { skipTxt: Boolean(options.skipDnsblTxt) }),
     checkDnswl(ip),
-    checkThreatFeeds(ip, { includeWave2A, includeWave2B }),
+    checkMailspikeWl(ip),
+    checkThreatFeeds(ip, { includeWave2A, includeWave2B, includeWave2C }),
     fetchAbuseIPDB(ip, keys.abuseipdb),
     fetchIPQS(ip, keys.ipqs),
     fetchVirusTotal(ip, keys.virustotal),
@@ -2323,13 +2367,15 @@ export async function analyzeTarget(rawTarget, options = {}) {
     singleWeakSignalGuard,
     tunnelScore,
     vpnProvider,
-    _flags: { mullvadHit, nordVpnHit, ivpnHit, x4bnetHit, openProxyHit, pcRisk, pcTypeLower },
+    _flags: { mullvadHit, nordVpnHit, ivpnHit, riseupVpnHit, tailscaleDerpHit, x4bnetHit, openProxyHit, pcRisk, pcTypeLower },
   } = anonEval;
 
   const isCompromised =
     pcTypeLower.includes('compromised') ||
     Boolean(feedsRes.emergingThreatsCompromised) ||
+    Boolean(feedsRes.criticalPathCompromisedListed) ||
     Boolean(feedsRes.feodoBotnetC2) ||
+    Boolean(feedsRes.c2Intel?.listed) ||
     shodanTags.includes('compromised') ||
     shodanTags.includes('malware') ||
     shodanTags.includes('botnet') ||
@@ -2351,10 +2397,13 @@ export async function analyzeTarget(rawTarget, options = {}) {
     Boolean(feedsRes.blocklistDeActiveAttacker) ||
     Boolean(feedsRes.cinsArmyThreatActor) ||
     Boolean(feedsRes.emergingThreatsCompromised) ||
+    Boolean(feedsRes.criticalPathCompromisedListed) ||
     Boolean(feedsRes.ipsumListed) ||
     Boolean(feedsRes.greenSnowAttacker) ||
     Boolean(feedsRes.feodoBotnetC2) ||
+    Boolean(feedsRes.c2Intel?.listed) ||
     Boolean(feedsRes.abuseipdbS100Listed) ||
+    Boolean(feedsRes.romain40kListed) ||
     Boolean(feedsRes.threatviewListed) ||
     Boolean(feedsRes.binaryDefenseListed) ||
     Boolean(feedsRes.bruteforceBlockerListed) ||
@@ -2363,6 +2412,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
     Boolean(feedsRes.fireholL1?.listed) ||
     Boolean(feedsRes.fireholL2?.listed) ||
     Boolean(feedsRes.fireholL3?.listed) ||
+    Boolean(feedsRes.fireholL4?.listed) ||
     Boolean(feedsRes.fireholWebserver?.listed) ||
     Boolean(feedsRes.fireholWebclient?.listed) ||
     Boolean(feedsRes.dshieldTop20?.listed) ||
@@ -2376,14 +2426,14 @@ export async function analyzeTarget(rawTarget, options = {}) {
     abuseDnsblHits.length > 0 ||
     sfsAppears ||
     Boolean(feedsRes.fireholAbusers30d?.listed) ||
-    Boolean(feedsRes.stopforumspam30dListed) ||
+    Boolean(feedsRes.stopforumspam180dListed || feedsRes.stopforumspam30dListed) ||
     Boolean(feedsRes.cleantalk30dListed) ||
     Boolean(feedsRes.botScout30dListed) ||
     abuseIpdbScore >= 25 ||
     Boolean(ipqs?.recent_abuse) ||
     Number(proxyCheck?.risk || 0) >= 66;
 
-  // Authoritative Whitelist / Trust-List Synthesis (DNSWL.org + Official CDN/Platform/Crawler/Public DNS)
+  // Authoritative Whitelist / Trust-List Synthesis (DNSWL.org + Mailspike WL + Official CDN/Platform/Payment/Monitoring/Crawler/Public DNS)
   const whitelistMatches = [];
   if (KNOWN_PUBLIC_DNS_MAP[ip.toLowerCase()]) {
     whitelistMatches.push({
@@ -2403,7 +2453,12 @@ export async function analyzeTarget(rawTarget, options = {}) {
   }
   for (const inf of feedsRes.officialWhitelistInfra || []) {
     whitelistMatches.push({
-      source: inf.category === 'cdn' ? 'Official CDN Edge Whitelist' : 'Official Platform Whitelist',
+      source:
+        inf.category === 'cdn'
+          ? 'Official CDN Edge Whitelist'
+          : inf.category === 'monitoring'
+            ? 'Official Monitoring Probe Whitelist'
+            : 'Official Platform / Payment Whitelist',
       category: inf.category,
       detail: `${inf.name} (${inf.cidr})`,
       trust: 'high',
@@ -2415,6 +2470,14 @@ export async function analyzeTarget(rawTarget, options = {}) {
       category: 'dnswl',
       detail: `${dnswlRes.categoryLabel} · ${dnswlRes.trustLabel} (${dnswlRes.rawCode})`,
       trust: dnswlRes.trustLevel >= 2 ? 'high' : dnswlRes.trustLevel === 1 ? 'medium' : 'listed',
+    });
+  }
+  if (mailspikeWlRes?.listed) {
+    whitelistMatches.push({
+      source: 'Mailspike Whitelist (wl.mailspike.net)',
+      category: 'mailspike_wl',
+      detail: `${mailspikeWlRes.trustLabel} (${mailspikeWlRes.rawCode})`,
+      trust: mailspikeWlRes.trust || 'medium',
     });
   }
   const whitelistObj = {
@@ -2429,6 +2492,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
           : 'none',
     primaryLabel: whitelistMatches[0]?.detail || null,
     dnswl: dnswlRes,
+    mailspikeWl: mailspikeWlRes,
     matches: whitelistMatches,
   };
 
@@ -2437,12 +2501,16 @@ export async function analyzeTarget(rawTarget, options = {}) {
   if (feedsRes.fireholL1?.listed) attackEvidence.push(`FireHOL L1 (${feedsRes.fireholL1.cidr})`);
   if (feedsRes.fireholL2?.listed) attackEvidence.push(`FireHOL L2 (${feedsRes.fireholL2.cidr})`);
   if (feedsRes.fireholL3?.listed) attackEvidence.push(`FireHOL L3 30d (${feedsRes.fireholL3.cidr})`);
+  if (feedsRes.fireholL4?.listed) attackEvidence.push(`FireHOL L4 Extended (${feedsRes.fireholL4.cidr})`);
   if (feedsRes.fireholWebserver?.listed) attackEvidence.push(`FireHOL Webserver Attack (${feedsRes.fireholWebserver.cidr})`);
   if (feedsRes.fireholWebclient?.listed) attackEvidence.push(`FireHOL Webclient Malware (${feedsRes.fireholWebclient.cidr})`);
   if (feedsRes.dshieldTop20?.listed) attackEvidence.push(`SANS DShield Top 20 Attacking Subnet (${feedsRes.dshieldTop20.cidr})`);
   if (feedsRes.feodoBotnetC2) attackEvidence.push('abuse.ch Feodo Botnet C2');
+  if (feedsRes.c2Intel?.listed) attackEvidence.push(`C2IntelFeeds 30d Active C2 (${feedsRes.c2Intel.ioc})`);
   if (feedsRes.cybercrimeListed) attackEvidence.push('Cybercrime Tracker Malware / C2');
-  if (feedsRes.abuseipdbS100Listed) attackEvidence.push('AbuseIPDB 100%-Confidence 30d Community Blocklist');
+  if (feedsRes.abuseipdbS100Listed) attackEvidence.push('AbuseIPDB 100%-Confidence 60d Community Blocklist');
+  if (feedsRes.romain40kListed) attackEvidence.push('RomainMarcoux Malicious IP (40k Active Threat Feed)');
+  if (feedsRes.criticalPathCompromisedListed) attackEvidence.push('CriticalPath Compromised Hosts Feed');
   if (feedsRes.threatviewListed) attackEvidence.push('ThreatView High-Confidence Threat Feed');
   if (feedsRes.binaryDefenseListed) attackEvidence.push('BinaryDefense Artillery Banlist');
   if (feedsRes.bruteforceBlockerListed) attackEvidence.push('BruteForceBlocker SSH Attacker List');
@@ -2453,7 +2521,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
   if (feedsRes.greenSnowAttacker) attackEvidence.push('GreenSnow Active Attackers');
   if (sansAttacks > 0 || sansCount > 0) attackEvidence.push(`SANS ISC: ${sansCount} packets / ${sansAttacks} targets`);
   if (attackDnsblHits.length > 0) attackEvidence.push(`Attack DNSBL: ${attackDnsblHits.map((h) => h.name).join(', ')}`);
-  if (isCompromised) attackEvidence.push('Compromised / Botnet indicator');
+  if (isCompromised) attackEvidence.push('Compromised / Botnet / C2 indicator');
   if (cves.length > 0) attackEvidence.push(`Shodan: ${cves.length} public CVEs`);
   if (vtMalicious > 0) attackEvidence.push(`VirusTotal: ${vtMalicious} malicious engines`);
 
@@ -2461,7 +2529,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
   if (abuseDnsblHits.length > 0) abuseEvidence.push(`Abuse DNSBL: ${abuseDnsblHits.map((h) => h.name).join(', ')}`);
   if (sfsAppears) abuseEvidence.push(`StopForumSpam: ${sfsFrequency} reports (${sfsConfidence.toFixed(1)}%)`);
   if (feedsRes.fireholAbusers30d?.listed) abuseEvidence.push(`FireHOL Abusers 30d (${feedsRes.fireholAbusers30d.cidr})`);
-  if (feedsRes.stopforumspam30dListed && !sfsAppears) abuseEvidence.push('StopForumSpam 30d Bulk Spammer List');
+  if ((feedsRes.stopforumspam180dListed || feedsRes.stopforumspam30dListed) && !sfsAppears) abuseEvidence.push('StopForumSpam 180d Bulk Spammer List');
   if (feedsRes.cleantalk30dListed) abuseEvidence.push('CleanTalk 30d Spam & Bot Abuse List');
   if (feedsRes.botScout30dListed) abuseEvidence.push('BotScout 30d Automated Spam-Bot List');
   if (abuseIpdbScore > 0) abuseEvidence.push(`AbuseIPDB: ${abuseIpdbScore}% (${abuseIpdb.totalReports} reports)`);
@@ -2488,6 +2556,10 @@ export async function analyzeTarget(rawTarget, options = {}) {
     deduct(36, bt(lang, 'f_vpn_l'), 'anonymity', bt(lang, 'f_vpn_d', { extra: ` (NordVPN ${feedsRes.nordVpn.hostname || ''})` }));
   } else if (ivpnHit) {
     deduct(36, bt(lang, 'f_vpn_l'), 'anonymity', bt(lang, 'f_vpn_d', { extra: ` (IVPN ${feedsRes.ivpn.hostname || ''})` }));
+  } else if (riseupVpnHit) {
+    deduct(36, bt(lang, 'f_vpn_l'), 'anonymity', bt(lang, 'f_vpn_d', { extra: ` (Riseup VPN ${feedsRes.riseupVpn.hostname || ''})` }));
+  } else if (tailscaleDerpHit) {
+    deduct(32, bt(lang, 'f_vpn_l'), 'anonymity', bt(lang, 'f_vpn_d', { extra: ` (Tailscale DERP ${feedsRes.tailscaleDerp.regionName || ''})` }));
   } else if (x4bnetHit) {
     deduct(34, bt(lang, 'f_x4bnet_l'), 'anonymity', bt(lang, 'f_x4bnet_d', { cidr: feedsRes.x4bnetVpn.cidr }));
   } else if (isVpn) {
@@ -2562,6 +2634,15 @@ export async function analyzeTarget(rawTarget, options = {}) {
   if (feedsRes.fireholL3?.listed && !feedsRes.spamhausDrop?.listed && !feedsRes.fireholL1?.listed && !feedsRes.fireholL2?.listed) {
     deductAttackFeed(18, bt(lang, 'f_firehol3_l'), bt(lang, 'f_firehol3_d', { cidr: feedsRes.fireholL3.cidr }));
   }
+  if (
+    feedsRes.fireholL4?.listed &&
+    !feedsRes.spamhausDrop?.listed &&
+    !feedsRes.fireholL1?.listed &&
+    !feedsRes.fireholL2?.listed &&
+    !feedsRes.fireholL3?.listed
+  ) {
+    deductAttackFeed(14, bt(lang, 'f_firehol4_l'), bt(lang, 'f_firehol4_d', { cidr: feedsRes.fireholL4.cidr }));
+  }
   if (feedsRes.fireholWebserver?.listed || feedsRes.fireholWebclient?.listed) {
     const webCidr = feedsRes.fireholWebserver?.cidr || feedsRes.fireholWebclient?.cidr;
     deductAttackFeed(18, bt(lang, 'f_fh_web_l'), bt(lang, 'f_fh_web_d', { cidr: webCidr }));
@@ -2572,11 +2653,20 @@ export async function analyzeTarget(rawTarget, options = {}) {
   if (feedsRes.feodoBotnetC2) {
     deductAttackFeed(40, bt(lang, 'f_feodo_l'), bt(lang, 'f_feodo_d'));
   }
+  if (feedsRes.c2Intel?.listed) {
+    deductAttackFeed(40, bt(lang, 'f_c2intel_l'), bt(lang, 'f_c2intel_d', { ioc: feedsRes.c2Intel.ioc }));
+  }
   if (feedsRes.cybercrimeListed) {
     deductAttackFeed(24, bt(lang, 'f_cybercrime_l'), bt(lang, 'f_cybercrime_d'));
   }
   if (feedsRes.abuseipdbS100Listed && abuseIpdbScore < 50) {
     deductAttackFeed(28, bt(lang, 'f_abuseipdb_comm_l'), bt(lang, 'f_abuseipdb_comm_d'));
+  }
+  if (feedsRes.romain40kListed) {
+    deductAttackFeed(20, bt(lang, 'f_romain40k_l'), bt(lang, 'f_romain40k_d'));
+  }
+  if (feedsRes.criticalPathCompromisedListed) {
+    deductAttackFeed(22, bt(lang, 'f_critpath_l'), bt(lang, 'f_critpath_d'));
   }
   if (feedsRes.blocklistDeActiveAttacker) {
     deductAttackFeed(24, bt(lang, 'f_blde_l'), bt(lang, 'f_blde_d'));
@@ -2630,7 +2720,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
   if (sfsAppears) {
     const sfsPenalty = sfsConfidence >= 70 ? 18 : sfsConfidence >= 30 ? 12 : 7;
     deduct(sfsPenalty, bt(lang, 'f_sfs_l'), 'abuse', bt(lang, 'f_sfs_d', { freq: sfsFrequency, conf: sfsConfidence.toFixed(1) }));
-  } else if (feedsRes.stopforumspam30dListed) {
+  } else if (feedsRes.stopforumspam180dListed || feedsRes.stopforumspam30dListed) {
     deduct(14, bt(lang, 'f_sfs30d_l'), 'abuse', bt(lang, 'f_sfs30d_d'));
   }
   if (feedsRes.cleantalk30dListed) {
@@ -2814,15 +2904,23 @@ export async function analyzeTarget(rawTarget, options = {}) {
       skipped: dnswlRes?.status === 'skipped',
     },
     {
+      id: 'mailspike-wl',
+      name: 'Mailspike Whitelist',
+      ok: mailspikeWlRes?.status !== 'query_error' && mailspikeWlRes?.status !== 'timeout',
+      latencyMs: mailspikeWlRes?.latencyMs || 0,
+      error: mailspikeWlRes?.status === 'query_error' || mailspikeWlRes?.status === 'timeout' ? mailspikeWlRes.reason : null,
+      skipped: mailspikeWlRes?.status === 'skipped',
+    },
+    {
       id: 'feeds',
       name:
         lang === 'en'
-          ? '32 Blacklist + 13 Whitelist DBs'
+          ? '49 Blacklist/Cloud + 18 Whitelist DBs'
           : lang === 'ja'
-            ? '32黒・13白 リアルタイム DB'
+            ? '49黒・クラウド + 18公式白 DB'
             : lang === 'zh-TW'
-              ? '32 黑名單 + 13 官方白名單庫'
-              : '32 黑名单 + 13 官方白名单库',
+              ? '49 黑名單·雲段 + 18 官方白名單庫'
+              : '49 黑名单·云段 + 18 官方白名单库',
       ok: true,
       latencyMs: 0,
       error: null,
@@ -2929,7 +3027,7 @@ function buildSpecialIpReport(ip, specialLabel, resolvedFrom, allResolvedIps) {
       attackEvidence: [],
       abuseEvidence: [],
     },
-    whitelist: { isWhitelisted: false, matchCount: 0, trustLevel: 'none', primaryLabel: null, dnswl: null, matches: [] },
+    whitelist: { isWhitelisted: false, matchCount: 0, trustLevel: 'none', primaryLabel: null, dnswl: null, mailspikeWl: null, matches: [] },
     subnetContamination: { supported: false, cidr24: null, pollutedNeighbors: 0, torNeighbors: 0, attackNeighbors: 0, sampleNeighbors: [], level: 'clean', label: 'Private IP', detail: specialLabel },
     scenarios: [],
     recommendations: [{ severity: 'info', title: specialLabel, detail: specialLabel }],

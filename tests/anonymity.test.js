@@ -356,3 +356,33 @@ test('Verified Official Crawler is exempt from false proxy flags, while Tor Full
   assert.equal(torRelay.proxyRiskLevel, 'confirmed');
   assert.ok(torRelay.evidence.some((e) => e.includes('Tor Full Network Relay')));
 });
+
+test('Official Riseup VPN gateways and Tailscale DERP relays trigger 99% confirmed VPN/Relay detection', () => {
+  const riseup = evaluateAnonymity({
+    ip: '51.159.197.108',
+    asn: 'AS12876',
+    ipType: { isDatacenter: true },
+    feedsRes: {
+      riseupVpn: { listed: true, hostname: 'vpn02-par.riseup.net', provider: 'Riseup VPN', location: 'Paris' },
+    },
+  });
+  assert.equal(riseup.isVpn, true);
+  assert.equal(riseup.isAnonymous, true);
+  assert.equal(riseup.confidence, 99);
+  assert.equal(riseup.proxyRiskLevel, 'confirmed');
+  assert.match(riseup.vpnProvider, /Riseup VPN/);
+
+  const derp = evaluateAnonymity({
+    ip: '199.38.181.104',
+    asn: 'AS24940',
+    ipType: { isDatacenter: true },
+    feedsRes: {
+      tailscaleDerp: { listed: true, hostname: 'derp1f.tailscale.com', provider: 'Tailscale DERP Relay', regionCode: 'nyc', regionName: 'New York City' },
+    },
+  });
+  assert.equal(derp.isVpn, true);
+  assert.equal(derp.isAnonymous, true);
+  assert.equal(derp.confidence, 99);
+  assert.equal(derp.proxyRiskLevel, 'confirmed');
+  assert.match(derp.vpnProvider, /Tailscale DERP Relay.*New York City/);
+});

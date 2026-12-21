@@ -333,3 +333,37 @@ test('Official CDN and Platform Whitelist feeds classify verified edges/platform
   assert.equal(tgNode.isPlatform, true);
   assert.equal(tgNode.confidence, 98);
 });
+
+test('Official Cloud Region registries (GCP/OCI/DO) and Stripe/UptimeRobot whitelists classify accurately at 98% confidence', () => {
+  const gcpHost = classifyIpType({
+    ip: '34.35.130.5',
+    asn: 'AS396982',
+    orgText: 'Google Cloud',
+    ipApi: { hosting: true },
+    feedsRes: {
+      officialCloud: { listed: true, provider: 'Google Cloud (GCP)', region: 'us-central1', cidr: '34.35.128.0/20' },
+    },
+  });
+  assert.equal(gcpHost.code, 'datacenter');
+  assert.equal(gcpHost.isDatacenter, true);
+  assert.equal(gcpHost.vendor, 'Google Cloud (GCP)');
+  assert.equal(gcpHost.cloudRegion, 'us-central1');
+  assert.equal(gcpHost.confidence, 98);
+  assert.match(gcpHost.usage, /us-central1/);
+
+  // Stripe API hosted on AWS IP must be whitelisted as official platform (not AWS VPS)
+  const stripeApi = classifyIpType({
+    ip: '13.112.224.240',
+    asn: 'AS16509',
+    orgText: 'Amazon.com, Inc.',
+    ipApi: { hosting: true },
+    feedsRes: {
+      officialWhitelistInfra: [{ id: 'stripeApi', name: 'Stripe Official API', category: 'platform', cidr: '13.112.224.240/32' }],
+    },
+  });
+  assert.equal(stripeApi.code, 'platform');
+  assert.equal(stripeApi.isPlatform, true);
+  assert.equal(stripeApi.isDatacenter, false);
+  assert.equal(stripeApi.vendor, 'Stripe Official API');
+  assert.equal(stripeApi.confidence, 98);
+});

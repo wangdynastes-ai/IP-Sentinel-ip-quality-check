@@ -898,3 +898,166 @@ export async function checkDnswl(ip, { queryFn = null } = {}) {
     return { supported: true, ...interpretDnswlResponse({ error: err }), latencyMs: Date.now() - t0 };
   }
 }
+
+const MAILSPIKE_WL_CODES = {
+  '127.0.0.17': { level: 1, grade: 'H2', label: 'Good Reputation (H2)', trust: 'medium' },
+  '127.0.0.18': { level: 2, grade: 'H3', label: 'Very Good Reputation (H3)', trust: 'high' },
+  '127.0.0.19': { level: 3, grade: 'H4', label: 'Excellent Reputation (H4)', trust: 'high' },
+  '127.0.0.20': { level: 4, grade: 'H5', label: 'Highest Trust Reputation (H5)', trust: 'high' },
+};
+
+/**
+ * Pure parser for official Mailspike Whitelist (`wl.mailspike.net`) return codes.
+ * Only H2–H5 (`127.0.0.17`–`127.0.0.20`) qualify as whitelisted positive reputation.
+ */
+export function interpretMailspikeWlResponse({ dohData = null, error = null, errorType = null } = {}) {
+  const zone = 'wl.mailspike.net';
+  if (error || errorType) {
+    const isTimeout = errorType === 'timeout' || isTimeoutError(error);
+    return {
+      zone,
+      listed: false,
+      status: isTimeout ? 'timeout' : 'query_error',
+      rawCode: null,
+      grade: null,
+      trustLevel: null,
+      trustLabel: null,
+      trust: null,
+      reason: isTimeout ? 'Mailspike WL query timeout' : String(error?.message || error || 'Query failed'),
+    };
+  }
+
+  const rcode = typeof dohData?.Status === 'number' ? dohData.Status : null;
+  if (rcode === 3) {
+    return {
+      zone,
+      listed: false,
+      status: 'not_listed',
+      rawCode: null,
+      grade: null,
+      trustLevel: null,
+      trustLabel: null,
+      trust: null,
+      reason: 'NXDOMAIN',
+    };
+  }
+  if (rcode !== 0) {
+    return {
+      zone,
+      listed: false,
+      status: 'query_error',
+      rawCode: null,
+      grade: null,
+      trustLevel: null,
+      trustLabel: null,
+      trust: null,
+      reason: RCODE_NAMES[rcode] || `RCODE_${rcode}`,
+    };
+  }
+
+  const aRecords = (dohData?.Answer || []).filter((a) => a.type === 1 && isIPv4(a.data)).map((a) => a.data.trim());
+  if (aRecords.length === 0) {
+    return {
+      zone,
+      listed: false,
+      status: 'not_listed',
+      rawCode: null,
+      grade: null,
+      trustLevel: null,
+      trustLabel: null,
+      trust: null,
+      reason: 'NODATA',
+    };
+  }
+
+  const rawCode = aRecords[0];
+  if (isQueryBlockedCode(rawCode)) {
+    return {
+      zone,
+      listed: false,
+      status: 'query_error',
+      rawCode,
+      grade: null,
+      trustLevel: null,
+      trustLabel: null,
+      trust: null,
+      reason: `Mailspike WL query refused / rate-limited (${rawCode})`,
+    };
+  }
+
+  const mapped = MAILSPIKE_WL_CODES[rawCode];
+  if (mapped) {
+    return {
+      zone,
+      listed: true,
+      status: 'whitelisted',
+      rawCode,
+      grade: mapped.grade,
+      trustLevel: mapped.level,
+      trustLabel: mapped.label,
+      trust: mapped.trust,
+      reason: `${mapped.label} (${rawCode})`,
+    };
+  }
+
+  if (rawCode === '127.0.0.15' || rawCode === '127.0.0.16') {
+    return {
+      zone,
+      listed: false,
+      status: 'not_listed',
+      rawCode,
+      grade: rawCode === '127.0.0.16' ? 'H1' : 'H0',
+      trustLevel: 0,
+      trustLabel: 'Neutral Baseline',
+      trust: null,
+      reason: `Neutral reputation (${rawCode})`,
+    };
+  }
+
+  return {
+    zone,
+    listed: false,
+    status: 'unknown_code',
+    rawCode,
+    grade: null,
+    trustLevel: null,
+    trustLabel: null,
+    trust: null,
+    reason: `Unknown Mailspike WL code ${rawCode}`,
+  };
+}
+
+export async function checkMailspikeWl(ip, { queryFn = null } = {}) {
+  if (!isIPv4(ip)) {
+    return {
+      zone: 'wl.mailspike.net',
+      supported: false,
+      listed: false,
+      status: 'skipped',
+      rawCode: null,
+      grade: null,
+      trustLevel: null,
+      trustLabel: null,
+      trust: null,
+      reason: 'IPv4 only',
+      latencyMs: 0,
+    };
+  }
+
+  const t0 = Date.now();
+  const wlEndpoints = ['https://cloudflare-dns.com/dns-query', 'https://dns.google/resolve'];
+  const runQuery = queryFn || ((qName, qType, ms) => dohQueryDetailed(qName, qType, ms, { endpoints: wlEndpoints }));
+  const reversed = ip.split('.').reverse().join('.');
+  const queryName = `${reversed}.wl.mailspike.net`;
+
+  try {
+    const res = await runQuery(queryName, 'A', 3800);
+    const parsed =
+      res && res.ok === false
+        ? interpretMailspikeWlResponse({ error: res.error, errorType: res.errorType })
+        : interpretMailspikeWlResponse({ dohData: res && res.ok === true ? res.data : res });
+    return { supported: true, ...parsed, latencyMs: Date.now() - t0 };
+  } catch (err) {
+    return { supported: true, ...interpretMailspikeWlResponse({ error: err }), latencyMs: Date.now() - t0 };
+  }
+}

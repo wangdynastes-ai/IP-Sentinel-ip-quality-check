@@ -502,8 +502,166 @@ export function matchIpcatIndex(ip, index) {
   return null;
 }
 
+/**
+ * Parse C2IntelFeeds 30-day active C2 CSV (`ip,ioc`, e.g. Cobalt Strike / Metasploit / Sliver C2).
+ */
+export function parseC2IntelCsv(text) {
+  const byIp = new Map();
+  const byPrefix24 = new Map();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const comma = line.indexOf(',');
+    const ipStr = (comma === -1 ? line : line.slice(0, comma)).trim();
+    const ioc = (comma === -1 ? 'Active C2 Server' : line.slice(comma + 1)).trim() || 'Active C2 Server';
+    if (!isIPv4(ipStr)) continue;
+    byIp.set(ipStr, ioc);
+    addPrefixIndex(byPrefix24, ipStr, 'C2Intel');
+  }
+  return { byIp, byPrefix24, count: byIp.size };
+}
+
+/**
+ * 256-bucket IPv4 Uint32Array + lazy IPv6 index for official public cloud regional IP registries
+ * (Google Cloud, Oracle Cloud, DigitalOcean). O(1) bucketed IPv4 lookup, zero-CPU lazy IPv6 load.
+ */
+export function buildCloudRegionIndex(v4Rows, v6RawRows = []) {
+  const n = v4Rows.length;
+  const counts = new Uint32Array(256);
+  const tmpStarts = new Uint32Array(n);
+  const tmpEnds = new Uint32Array(n);
+  const tmpLens = new Uint8Array(n);
+  const tmpRegions = new Array(n);
+  let valid = 0;
+
+  for (let i = 0; i < n; i += 1) {
+    const row = v4Rows[i];
+    const cidrStr = row?.cidr;
+    if (!cidrStr) continue;
+    const slash = cidrStr.indexOf('/');
+    const ipPart = slash === -1 ? cidrStr : cidrStr.slice(0, slash);
+    const plen = slash === -1 ? 32 : Number(cidrStr.slice(slash + 1));
+    if (Number.isNaN(plen) || plen < 8 || plen > 32) continue;
+    const ipInt = ipv4ToUint32(ipPart);
+    if (ipInt === null) continue;
+    const mask = plen === 32 ? 0xffffffff : ((0xffffffff << (32 - plen)) >>> 0);
+    const start = (ipInt & mask) >>> 0;
+    const end = (start | (~mask >>> 0)) >>> 0;
+    tmpStarts[valid] = start;
+    tmpEnds[valid] = end;
+    tmpLens[valid] = plen;
+    tmpRegions[valid] = row.region || null;
+    counts[start >>> 24] += 1;
+    valid += 1;
+  }
+
+  const offsets = new Uint32Array(257);
+  for (let o = 0; o < 256; o += 1) {
+    offsets[o + 1] = offsets[o] + counts[o];
+  }
+  const cursor = new Uint32Array(offsets.subarray(0, 256));
+  const starts = new Uint32Array(valid);
+  const ends = new Uint32Array(valid);
+  const lens = new Uint8Array(valid);
+  const regions = new Array(valid);
+
+  for (let i = 0; i < valid; i += 1) {
+    const bucket = tmpStarts[i] >>> 24;
+    const dst = cursor[bucket];
+    cursor[bucket] = dst + 1;
+    starts[dst] = tmpStarts[i];
+    ends[dst] = tmpEnds[i];
+    lens[dst] = tmpLens[i];
+    regions[dst] = tmpRegions[i];
+  }
+
+  return {
+    starts,
+    ends,
+    lens,
+    regions,
+    offsets,
+    v4Count: valid,
+    v6Raw: v6RawRows,
+    v6CompiledBuckets: null,
+    count: valid + v6RawRows.length,
+  };
+}
+
+export function matchCloudRegionIndex(ip, index, providerName) {
+  if (!index || !index.count) return null;
+  if (isIPv4(ip)) {
+    const ipInt = ipv4ToUint32(ip);
+    if (ipInt === null) return null;
+    const bucket = ipInt >>> 24;
+    const lo = index.offsets[bucket];
+    const hi = index.offsets[bucket + 1];
+    const { starts, ends, lens, regions } = index;
+    let bestIdx = -1;
+    let bestLen = -1;
+    for (let i = lo; i < hi; i += 1) {
+      if (ipInt >= starts[i] && ipInt <= ends[i] && lens[i] > bestLen) {
+        bestIdx = i;
+        bestLen = lens[i];
+      }
+    }
+    if (bestIdx !== -1) {
+      return {
+        listed: true,
+        provider: providerName,
+        region: regions[bestIdx] || null,
+        cidr: `${uint32ToIpv4(starts[bestIdx])}/${lens[bestIdx]}`,
+      };
+    }
+    return null;
+  }
+
+  if (isIPv6(ip) && index.v6Raw.length > 0) {
+    const ipVal = ipv6ToBigInt(ip);
+    if (ipVal === null) return null;
+    const hextet = Number(ipVal >> 112n);
+    if (!index.v6CompiledBuckets) {
+      const buckets = new Map();
+      for (const row of index.v6Raw) {
+        const c = row.cidr;
+        const colon = c.indexOf(':');
+        if (colon === -1) continue;
+        const h = colon === 0 ? 0 : parseInt(c.slice(0, colon), 16);
+        if (Number.isNaN(h)) continue;
+        let arr = buckets.get(h);
+        if (!arr) {
+          arr = [];
+          buckets.set(h, arr);
+        }
+        arr.push(row);
+      }
+      index.v6CompiledBuckets = { raw: buckets, compiled: new Map() };
+    }
+    let compiled = index.v6CompiledBuckets.compiled.get(hextet);
+    if (!compiled) {
+      compiled = [];
+      for (const row of index.v6CompiledBuckets.raw.get(hextet) || []) {
+        const parsed = parseIpv6Cidr(row.cidr, row.region || null);
+        if (parsed) compiled.push(parsed);
+      }
+      index.v6CompiledBuckets.compiled.set(hextet, compiled);
+    }
+    for (const entry of compiled) {
+      if ((ipVal & entry.mask) === entry.net) {
+        return {
+          listed: true,
+          provider: providerName,
+          region: entry.meta || null,
+          cidr: entry.cidr,
+        };
+      }
+    }
+  }
+  return null;
+}
+
 // =========================================================================
-// WAVE 1 (CORE — 19 upstream fetches -> 47 cold subrequests total < 50 limit)
+// WAVE 1 (CORE — 18 upstream fetches -> 47 cold subrequests total < 50 limit)
 // =========================================================================
 const ipFeeds = {
   torExit: { label: 'Tor', url: 'https://check.torproject.org/torbulkexitlist', blob: '', count: 0, updatedAt: 0, loading: null },
@@ -537,40 +695,60 @@ const bucketedCidrFeeds = {
   fireholL2: { url: 'https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level2.netset', ignoreBogons: true, index: null, updatedAt: 0, loading: null },
 };
 
-const ipcatFeed = { url: 'https://raw.githubusercontent.com/client9/ipcat/master/datacenters.csv', index: null, updatedAt: 0, loading: null };
-
 // =========================================================================
-// WAVE 2A (EXTENDED BLACKLISTS + IPv6 + PROXIES — 19 fetches)
+// WAVE 2A (HEAVY BLACKLISTS, C2 & COMPROMISED — 16 fetches, 0 redirects)
 // =========================================================================
 const extIpFeeds = {
-  stopforumspam30d: { label: 'SFS-30d', url: 'https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/stopforumspam_30d.ipset', blob: '', count: 0, updatedAt: 0, loading: null },
+  romain40k: { label: 'Malicious-40k', url: 'https://raw.githubusercontent.com/romainmarcoux/malicious-ip/main/full-40k.txt', blob: '', count: 0, updatedAt: 0, loading: null },
   cleantalk30d: { label: 'CleanTalk-30d', url: 'https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/cleantalk_30d.ipset', blob: '', count: 0, updatedAt: 0, loading: null },
   threatviewHigh: { label: 'ThreatView', url: 'https://threatview.io/Downloads/IP-High-Confidence-Feed.txt', blob: '', count: 0, updatedAt: 0, loading: null },
-  binaryDefense: { label: 'BinaryDefense', url: 'https://www.binarydefense.com/banlist.txt', blob: '', count: 0, updatedAt: 0, loading: null },
+  binaryDefense: { label: 'BinaryDefense', url: 'https://binarydefense.com/banlist.txt', blob: '', count: 0, updatedAt: 0, loading: null },
   bruteforceBlocker: { label: 'BruteForceBlocker', url: 'https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/bruteforceblocker.ipset', blob: '', count: 0, updatedAt: 0, loading: null },
   botScout30d: { label: 'BotScout-30d', url: 'https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/botscout_30d.ipset', blob: '', count: 0, updatedAt: 0, loading: null },
   cybercrime: { label: 'Cybercrime', url: 'https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/cybercrime.ipset', blob: '', count: 0, updatedAt: 0, loading: null },
-  torAllNodes: { label: 'Tor-Relay', url: 'https://raw.githubusercontent.com/SecOps-Institute/Tor-IP-Addresses/master/tor-nodes.lst', blob: '', count: 0, updatedAt: 0, loading: null },
+  criticalPathCompromised: { label: 'CritPath-Comp', url: 'https://raw.githubusercontent.com/CriticalPathSecurity/Public-Intelligence-Feeds/master/compromised-ips.txt', blob: '', count: 0, updatedAt: 0, loading: null },
 };
 
-const extProxyFeeds = {
-  fireholSslProxies30d: { label: 'Proxy-SSL30d', format: 'ip', url: 'https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/sslproxies_30d.ipset', blob: '', count: 0, updatedAt: 0, loading: null },
-  jetkai: { label: 'Proxy-JetKai', format: 'hostport', url: 'https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies.txt', blob: '', count: 0, updatedAt: 0, loading: null },
-  proxyScrape: { label: 'Proxy-ProxyScrape', format: 'hostport', url: 'https://api.proxyscrape.com/v2/?request=displayproxies&protocol=all&timeout=10000&country=all&ssl=all&anonymity=all', blob: '', count: 0, updatedAt: 0, loading: null },
+// Active 30-day Cobalt Strike / C2 Intel CSV feed (ip,ioc)
+const c2Intel30dFeed = {
+  url: 'https://raw.githubusercontent.com/drb-ra/C2IntelFeeds/master/feeds/IPC2s-30day.csv',
+  byIp: new Map(),
+  byPrefix24: new Map(),
+  count: 0,
+  updatedAt: 0,
+  loading: null,
 };
 
-// Sorted 193k+ AbuseIPDB 100%-confidence 30d feed (zero-parse O(log N) binary search)
+// Strictly sorted 249k+ AbuseIPDB 100%-confidence 60d feed (zero-parse O(log N) binary search)
 const abuseipdbS100Feed = {
-  url: 'https://raw.githubusercontent.com/borestad/blocklist-abuseipdb/main/abuseipdb-s100-30d.ipv4',
+  url: 'https://raw.githubusercontent.com/borestad/blocklist-abuseipdb/main/abuseipdb-s100-60d.ipv4',
   text: '',
   count: 0,
   updatedAt: 0,
   loading: null,
 };
 
-// Sorted 174k+ FireHOL Abusers 30d aggregated netset (zero-parse O(log N) CIDR binary search)
+// Strictly sorted 280k+ StopForumSpam 180d ipset (zero-parse O(log N) binary search)
+const stopforumspam180dFeed = {
+  url: 'https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/stopforumspam_180d.ipset',
+  text: '',
+  count: 0,
+  updatedAt: 0,
+  loading: null,
+};
+
+// Strictly sorted 174k+ FireHOL Abusers 30d aggregated netset (zero-parse O(log N) CIDR binary search)
 const fireholAbusers30dFeed = {
   url: 'https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_abusers_30d.netset',
+  text: '',
+  count: 0,
+  updatedAt: 0,
+  loading: null,
+};
+
+// Strictly sorted 172k+ FireHOL Level 4 extended attack/hijack/spyware netset (zero-parse O(log N) CIDR binary search)
+const fireholLevel4Feed = {
+  url: 'https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level4.netset',
   text: '',
   count: 0,
   updatedAt: 0,
@@ -584,6 +762,43 @@ const extBucketedCidrFeeds = {
   fireholWebclient: { url: 'https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_webclient.netset', ignoreBogons: true, index: null, updatedAt: 0, loading: null },
 };
 
+// =========================================================================
+// WAVE 2B (IPv6, OFFICIAL VPN/RELAYS, PROXIES, CLOUD REGIONS & DSHIELD — 15 fetches, 0 redirects)
+// =========================================================================
+const torAllNodesFeed = {
+  label: 'Tor-Relay',
+  url: 'https://raw.githubusercontent.com/SecOps-Institute/Tor-IP-Addresses/master/tor-nodes.lst',
+  blob: '',
+  count: 0,
+  updatedAt: 0,
+  loading: null,
+};
+
+const extProxyFeeds = {
+  fireholSslProxies30d: { label: 'Proxy-SSL30d', format: 'ip', url: 'https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/sslproxies_30d.ipset', blob: '', count: 0, updatedAt: 0, loading: null },
+  jetkai: { label: 'Proxy-JetKai', format: 'hostport', url: 'https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies.txt', blob: '', count: 0, updatedAt: 0, loading: null },
+  proxyScrape: { label: 'Proxy-ProxyScrape', format: 'hostport', url: 'https://api.proxyscrape.com/v2/?request=displayproxies&protocol=all&timeout=10000&country=all&ssl=all&anonymity=all', blob: '', count: 0, updatedAt: 0, loading: null },
+  speedxSocks5: { label: 'Proxy-SpeedX', format: 'hostport', protoOverride: 'SOCKS5', url: 'https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt', blob: '', count: 0, updatedAt: 0, loading: null },
+};
+
+const riseupVpnFeed = {
+  url: 'https://api.black.riseup.net/3/config/eip-service.json',
+  byIp: new Map(),
+  byPrefix24: new Map(),
+  updatedAt: 0,
+  loading: null,
+};
+
+const tailscaleDerpFeed = {
+  url: 'https://controlplane.tailscale.com/derpmap/default',
+  byIp: new Map(),
+  byPrefix24: new Map(),
+  updatedAt: 0,
+  loading: null,
+};
+
+const ipcatFeed = { url: 'https://raw.githubusercontent.com/client9/ipcat/master/datacenters.csv', index: null, updatedAt: 0, loading: null };
+
 // Full IPv6 Threat, Commercial VPN & Global Datacenter CIDR Databases (35,600+ IPv6 CIDRs)
 const ipv6CidrFeeds = {
   spamhausDropV6: { url: 'https://www.spamhaus.org/drop/dropv6.txt', index: null, updatedAt: 0, loading: null },
@@ -591,9 +806,13 @@ const ipv6CidrFeeds = {
   globalDcV6: { url: 'https://raw.githubusercontent.com/josephrocca/is-vpn/main/vpn-or-datacenter-ipv6-ranges.txt', index: null, updatedAt: 0, loading: null },
 };
 
-// =========================================================================
-// WAVE 2B (OFFICIAL WHITELISTS + VERIFIED CRAWLERS + DSHIELD — 15 fetches)
-// =========================================================================
+// Official First-Party Public Cloud Regional IP Registries (Google Cloud, Oracle Cloud, DigitalOcean — 14.5k+ regional CIDRs)
+const officialCloudFeeds = {
+  gcpCloud: { provider: 'Google Cloud (GCP)', format: 'gcp_json', url: 'https://www.gstatic.com/ipranges/cloud.json', index: null, updatedAt: 0, loading: null },
+  oracleCloud: { provider: 'Oracle Cloud (OCI)', format: 'oracle_json', url: 'https://docs.oracle.com/en-us/iaas/tools/public_ip_ranges.json', index: null, updatedAt: 0, loading: null },
+  digitalOcean: { provider: 'DigitalOcean', format: 'do_csv', url: 'https://www.digitalocean.com/geo/google.csv', index: null, updatedAt: 0, loading: null },
+};
+
 const dshieldTop20Feed = {
   url: 'https://feeds.dshield.org/block.txt',
   entries: [],
@@ -601,19 +820,23 @@ const dshieldTop20Feed = {
   loading: null,
 };
 
-// Verified Official Search & AI Crawlers (8 authoritative JSON registries)
+// =========================================================================
+// WAVE 2C (OFFICIAL WHITELISTS + VERIFIED CRAWLERS — 18 fetches, 0 redirects)
+// =========================================================================
+// Verified Official Search & AI Crawlers (9 authoritative JSON registries)
 const crawlerFeeds = {
-  googlebot: { name: 'Googlebot', url: 'https://developers.google.com/static/search/apis/ipranges/googlebot.json', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
-  googleSpecial: { name: 'Google Special Crawler', url: 'https://developers.google.com/static/search/apis/ipranges/special-crawlers.json', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
+  googlebot: { name: 'Googlebot / Google Crawler', url: 'https://developers.google.com/static/crawling/ipranges/common-crawlers.json', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
+  googleSpecial: { name: 'Google Special Crawler', url: 'https://developers.google.com/static/crawling/ipranges/special-crawlers.json', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
   bingbot: { name: 'Bingbot', url: 'https://www.bing.com/toolbox/bingbot.json', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
   applebot: { name: 'Applebot', url: 'https://search.developer.apple.com/applebot.json', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
   gptbot: { name: 'OpenAI GPTBot', url: 'https://openai.com/gptbot.json', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
   oaiSearchBot: { name: 'OpenAI OAI-SearchBot', url: 'https://openai.com/searchbot.json', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
   chatgptUser: { name: 'OpenAI ChatGPT-User', url: 'https://openai.com/chatgpt-user.json', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
   perplexityBot: { name: 'PerplexityBot', url: 'https://www.perplexity.ai/perplexitybot.json', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
+  ahrefsBot: { name: 'AhrefsBot', url: 'https://api.ahrefs.com/v3/public/crawler-ip-ranges', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
 };
 
-// Official First-Party Platform & CDN Edge Whitelist Registries
+// Official First-Party Platform, Payment, Monitoring & CDN Edge Whitelist Registries (9 feeds)
 const whitelistInfraFeeds = {
   cloudflareV4: { name: 'Cloudflare Official Edge', category: 'cdn', format: 'lines_v4', url: 'https://www.cloudflare.com/ips-v4', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
   cloudflareV6: { name: 'Cloudflare Official Edge', category: 'cdn', format: 'lines_v6', url: 'https://www.cloudflare.com/ips-v6', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
@@ -621,6 +844,9 @@ const whitelistInfraFeeds = {
   github: { name: 'GitHub Official Infrastructure', category: 'platform', format: 'github_meta', url: 'https://api.github.com/meta', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
   googleFirstParty: { name: 'Google Official Services', category: 'platform', format: 'prefixes_json', url: 'https://www.gstatic.com/ipranges/goog.json', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
   telegram: { name: 'Telegram Official Datacenters', category: 'platform', format: 'mixed_lines', url: 'https://core.telegram.org/resources/cidr.txt', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
+  stripeApi: { name: 'Stripe Official API', category: 'platform', format: 'stripe_json', jsonKey: 'API', url: 'https://stripe.com/files/ips/ips_api.json', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
+  stripeWebhooks: { name: 'Stripe Official Webhooks', category: 'platform', format: 'stripe_json', jsonKey: 'WEBHOOKS', url: 'https://stripe.com/files/ips/ips_webhooks.json', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
+  uptimeRobot: { name: 'UptimeRobot Official Monitoring', category: 'monitoring', format: 'lines_v4', url: 'https://uptimerobot.com/inc/files/ips/IPv4.txt', v4: [], v6: [], count: 0, updatedAt: 0, loading: null },
 };
 
 function blobHasIp(blob, ip) {
@@ -641,7 +867,7 @@ function findOpenProxyInUrlBlob(blob, ip, source) {
   return { protocol: proto || 'PROXY', port: Number(port) || null, source };
 }
 
-function findOpenProxyInHostPortBlob(blob, ip, source) {
+function findOpenProxyInHostPortBlob(blob, ip, source, protoOverride = 'PROXY') {
   if (!blob) return null;
   const needle = `\n${ip}:`;
   const idx = blob.indexOf(needle);
@@ -649,7 +875,7 @@ function findOpenProxyInHostPortBlob(blob, ip, source) {
   const portStart = idx + needle.length;
   const lineEnd = blob.indexOf('\n', portStart);
   const portStr = blob.slice(portStart, lineEnd === -1 ? undefined : lineEnd).trim();
-  return { protocol: 'PROXY', port: Number(portStr) || null, source };
+  return { protocol: protoOverride || 'PROXY', port: Number(portStr) || null, source };
 }
 
 function collectPrefixHitsFromBlob(blob, prefixDot, selfIp, tag, neighborMap) {
@@ -805,68 +1031,226 @@ async function loadGenericProxyFeed(feed) {
   return feed.loading;
 }
 
-async function loadAbuseIpdbS100Feed() {
+async function loadSortedBlobFeed(feed, headerRegex, bytesPerLineFallback = 16) {
   const now = Date.now();
-  if (abuseipdbS100Feed.text && now - abuseipdbS100Feed.updatedAt < FEED_TTL_MS) return abuseipdbS100Feed;
-  if (abuseipdbS100Feed.loading) return abuseipdbS100Feed.loading;
+  if (feed.text && now - feed.updatedAt < FEED_TTL_MS) return feed;
+  if (feed.loading) return feed.loading;
 
-  abuseipdbS100Feed.loading = (async () => {
+  feed.loading = (async () => {
     try {
-      const res = await fetch(abuseipdbS100Feed.url, {
-        headers: { 'User-Agent': 'IP-Sentinel/3.9' },
+      const res = await fetch(feed.url, {
+        headers: { 'User-Agent': 'IP-Sentinel/4.0' },
         cf: { cacheTtl: 21600, cacheEverything: true },
-        signal: AbortSignal.timeout(7000),
+        signal: AbortSignal.timeout(7500),
       });
-      if (!res.ok) return abuseipdbS100Feed;
+      if (!res.ok) return feed;
       const text = await res.text();
-      const m = text.slice(0, 600).match(/Number of ips:\s*(\d+)/i);
-      const count = m ? Number(m[1]) : Math.max(0, Math.round(text.length / 55));
+      const m = text.slice(0, 1600).match(headerRegex);
+      const count = m ? Number(m[1]) : Math.max(0, Math.round(text.length / bytesPerLineFallback));
       if (count > 0) {
-        abuseipdbS100Feed.text = text;
-        abuseipdbS100Feed.count = count;
-        abuseipdbS100Feed.updatedAt = Date.now();
+        feed.text = text;
+        feed.count = count;
+        feed.updatedAt = Date.now();
       }
     } catch {
       // keep previous cache
     } finally {
-      abuseipdbS100Feed.loading = null;
+      feed.loading = null;
     }
-    return abuseipdbS100Feed;
+    return feed;
   })();
 
-  return abuseipdbS100Feed.loading;
+  return feed.loading;
 }
 
-async function loadFireholAbusers30dFeed() {
+async function loadC2Intel30dFeed() {
   const now = Date.now();
-  if (fireholAbusers30dFeed.text && now - fireholAbusers30dFeed.updatedAt < FEED_TTL_MS) return fireholAbusers30dFeed;
-  if (fireholAbusers30dFeed.loading) return fireholAbusers30dFeed.loading;
+  if (c2Intel30dFeed.count > 0 && now - c2Intel30dFeed.updatedAt < FEED_TTL_MS) return c2Intel30dFeed;
+  if (c2Intel30dFeed.loading) return c2Intel30dFeed.loading;
 
-  fireholAbusers30dFeed.loading = (async () => {
+  c2Intel30dFeed.loading = (async () => {
     try {
-      const res = await fetch(fireholAbusers30dFeed.url, {
-        headers: { 'User-Agent': 'IP-Sentinel/3.9' },
-        cf: { cacheTtl: 21600, cacheEverything: true },
-        signal: AbortSignal.timeout(7000),
+      const res = await fetch(c2Intel30dFeed.url, {
+        headers: { 'User-Agent': 'IP-Sentinel/4.0' },
+        cf: { cacheTtl: 14400, cacheEverything: true },
+        signal: AbortSignal.timeout(6500),
       });
-      if (!res.ok) return fireholAbusers30dFeed;
+      if (!res.ok) return c2Intel30dFeed;
       const text = await res.text();
-      const m = text.slice(0, 1400).match(/Entries\s*:\s*(\d+)/i);
-      const count = m ? Number(m[1]) : Math.max(0, Math.round(text.length / 15));
-      if (count > 0) {
-        fireholAbusers30dFeed.text = text;
-        fireholAbusers30dFeed.count = count;
-        fireholAbusers30dFeed.updatedAt = Date.now();
+      const parsed = parseC2IntelCsv(text);
+      if (parsed.count > 0) {
+        c2Intel30dFeed.byIp = parsed.byIp;
+        c2Intel30dFeed.byPrefix24 = parsed.byPrefix24;
+        c2Intel30dFeed.count = parsed.count;
+        c2Intel30dFeed.updatedAt = Date.now();
       }
     } catch {
       // keep previous cache
     } finally {
-      fireholAbusers30dFeed.loading = null;
+      c2Intel30dFeed.loading = null;
     }
-    return fireholAbusers30dFeed;
+    return c2Intel30dFeed;
   })();
 
-  return fireholAbusers30dFeed.loading;
+  return c2Intel30dFeed.loading;
+}
+
+async function loadRiseupVpnFeed() {
+  const now = Date.now();
+  if (riseupVpnFeed.byIp.size > 0 && now - riseupVpnFeed.updatedAt < FEED_TTL_MS) return riseupVpnFeed;
+  if (riseupVpnFeed.loading) return riseupVpnFeed.loading;
+
+  riseupVpnFeed.loading = (async () => {
+    try {
+      const res = await fetch(riseupVpnFeed.url, {
+        headers: { 'User-Agent': 'IP-Sentinel/4.0', Accept: 'application/json' },
+        cf: { cacheTtl: 21600, cacheEverything: true },
+        signal: AbortSignal.timeout(6500),
+      });
+      if (!res.ok) return riseupVpnFeed;
+      const data = await res.json();
+      const next = new Map();
+      const prefixMap = new Map();
+      for (const gw of data?.gateways || []) {
+        if (gw.ip_address && isIPv4(gw.ip_address)) {
+          next.set(gw.ip_address, {
+            hostname: gw.host || null,
+            provider: 'Riseup VPN',
+            location: gw.location || null,
+          });
+          addPrefixIndex(prefixMap, gw.ip_address, 'RiseupVPN');
+        }
+      }
+      if (next.size > 0) {
+        riseupVpnFeed.byIp = next;
+        riseupVpnFeed.byPrefix24 = prefixMap;
+        riseupVpnFeed.updatedAt = Date.now();
+      }
+    } catch {
+      // keep previous cache
+    } finally {
+      riseupVpnFeed.loading = null;
+    }
+    return riseupVpnFeed;
+  })();
+
+  return riseupVpnFeed.loading;
+}
+
+async function loadTailscaleDerpFeed() {
+  const now = Date.now();
+  if (tailscaleDerpFeed.byIp.size > 0 && now - tailscaleDerpFeed.updatedAt < FEED_TTL_MS) return tailscaleDerpFeed;
+  if (tailscaleDerpFeed.loading) return tailscaleDerpFeed.loading;
+
+  tailscaleDerpFeed.loading = (async () => {
+    try {
+      const res = await fetch(tailscaleDerpFeed.url, {
+        headers: { 'User-Agent': 'IP-Sentinel/4.0', Accept: 'application/json' },
+        cf: { cacheTtl: 21600, cacheEverything: true },
+        signal: AbortSignal.timeout(6500),
+      });
+      if (!res.ok) return tailscaleDerpFeed;
+      const data = await res.json();
+      const next = new Map();
+      const prefixMap = new Map();
+      for (const region of Object.values(data?.Regions || {})) {
+        const regionName = region.RegionName || region.RegionCode || null;
+        for (const node of region.Nodes || []) {
+          const info = {
+            hostname: node.HostName || node.Name || null,
+            provider: 'Tailscale DERP Relay',
+            regionCode: region.RegionCode || null,
+            regionName,
+          };
+          if (node.IPv4 && isIPv4(node.IPv4)) {
+            next.set(node.IPv4, info);
+            addPrefixIndex(prefixMap, node.IPv4, 'Tailscale-DERP');
+          }
+          if (node.IPv6 && isIPv6(node.IPv6)) {
+            next.set(node.IPv6.toLowerCase(), info);
+          }
+        }
+      }
+      if (next.size > 0) {
+        tailscaleDerpFeed.byIp = next;
+        tailscaleDerpFeed.byPrefix24 = prefixMap;
+        tailscaleDerpFeed.updatedAt = Date.now();
+      }
+    } catch {
+      // keep previous cache
+    } finally {
+      tailscaleDerpFeed.loading = null;
+    }
+    return tailscaleDerpFeed;
+  })();
+
+  return tailscaleDerpFeed.loading;
+}
+
+async function loadOfficialCloudFeed(key) {
+  const feed = officialCloudFeeds[key];
+  const now = Date.now();
+  if (feed.index && feed.index.count > 0 && now - feed.updatedAt < FEED_TTL_MS) return feed.index;
+  if (feed.loading) return feed.loading;
+
+  feed.loading = (async () => {
+    try {
+      const res = await fetch(feed.url, {
+        headers: { 'User-Agent': 'IP-Sentinel/4.0', Accept: 'application/json,text/plain' },
+        cf: { cacheTtl: 43200, cacheEverything: true },
+        signal: AbortSignal.timeout(7000),
+      });
+      if (!res.ok) return feed.index;
+      const v4Rows = [];
+      const v6RawRows = [];
+
+      if (feed.format === 'gcp_json') {
+        const data = await res.json();
+        for (const p of data?.prefixes || []) {
+          const region = p.scope || null;
+          if (p.ipv4Prefix) v4Rows.push({ cidr: p.ipv4Prefix, region });
+          else if (p.ipv6Prefix) v6RawRows.push({ cidr: p.ipv6Prefix, region });
+        }
+      } else if (feed.format === 'oracle_json') {
+        const data = await res.json();
+        for (const reg of data?.regions || []) {
+          const region = reg.region || null;
+          for (const c of reg.cidrs || []) {
+            if (!c.cidr) continue;
+            if (c.cidr.includes(':')) v6RawRows.push({ cidr: c.cidr, region });
+            else v4Rows.push({ cidr: c.cidr, region });
+          }
+        }
+      } else if (feed.format === 'do_csv') {
+        const text = await res.text();
+        for (const rawLine of text.split(/\r?\n/)) {
+          const line = rawLine.trim();
+          if (!line || line.startsWith('#')) continue;
+          const cols = line.split(',');
+          const cidr = (cols[0] || '').trim();
+          if (!cidr) continue;
+          const cc = (cols[1] || '').trim();
+          const city = (cols[3] || '').trim();
+          const region = [city, cc].filter(Boolean).join(', ') || null;
+          if (cidr.includes(':')) v6RawRows.push({ cidr, region });
+          else v4Rows.push({ cidr, region });
+        }
+      }
+
+      const idx = buildCloudRegionIndex(v4Rows, v6RawRows);
+      if (idx.count > 0) {
+        feed.index = idx;
+        feed.updatedAt = Date.now();
+      }
+    } catch {
+      // keep previous cache
+    } finally {
+      feed.loading = null;
+    }
+    return feed.index;
+  })();
+
+  return feed.loading;
 }
 
 async function loadDshieldTop20Feed() {
@@ -1282,6 +1666,9 @@ async function loadWhitelistInfraFeed(key) {
         for (const svc of ['web', 'api', 'git', 'hooks', 'pages', 'packages']) {
           for (const c of data?.[svc] || []) addToken(c, `GitHub (${svc})`);
         }
+      } else if (feed.format === 'stripe_json') {
+        const data = await res.json();
+        for (const c of data?.[feed.jsonKey] || []) addToken(c, feed.name);
       }
 
       if (v4.length + v6.length > 0) {
@@ -1328,12 +1715,21 @@ export function areWave2AWarm() {
   return (
     Boolean(abuseipdbS100Feed.text) &&
     now - abuseipdbS100Feed.updatedAt < FEED_TTL_MS &&
-    Boolean(fireholAbusers30dFeed.text) &&
-    Boolean(ipv6CidrFeeds.globalDcV6.index?.count)
+    Boolean(stopforumspam180dFeed.text) &&
+    Boolean(fireholLevel4Feed.text)
   );
 }
 
 export function areWave2BWarm() {
+  const now = Date.now();
+  return (
+    Boolean(ipv6CidrFeeds.globalDcV6.index?.count) &&
+    now - ipv6CidrFeeds.globalDcV6.updatedAt < FEED_TTL_MS &&
+    Boolean(officialCloudFeeds.gcpCloud.index?.count)
+  );
+}
+
+export function areWave2CWarm() {
   const now = Date.now();
   return (
     crawlerFeeds.googlebot.count > 0 &&
@@ -1343,34 +1739,49 @@ export function areWave2BWarm() {
 }
 
 export function areExtendedFeedsWarm() {
-  return areWave2AWarm() && areWave2BWarm();
+  return areWave2AWarm() && areWave2BWarm() && areWave2CWarm();
 }
 
 export async function warmWave2A() {
   await Promise.allSettled([
-    loadAbuseIpdbS100Feed(),
-    loadFireholAbusers30dFeed(),
+    loadSortedBlobFeed(abuseipdbS100Feed, /Number of ips:\s*(\d+)/i, 55),
+    loadSortedBlobFeed(stopforumspam180dFeed, /Entries\s*:\s*(\d+)/i, 14),
+    loadSortedBlobFeed(fireholAbusers30dFeed, /Entries\s*:\s*(\d+)/i, 15),
+    loadSortedBlobFeed(fireholLevel4Feed, /Entries\s*:\s*(\d+)/i, 15),
     loadGenericBucketedCidrFeed(extBucketedCidrFeeds.fireholL3),
     loadGenericBucketedCidrFeed(extBucketedCidrFeeds.fireholWebserver),
     loadGenericBucketedCidrFeed(extBucketedCidrFeeds.fireholWebclient),
     ...Object.values(extIpFeeds).map((f) => loadGenericIpFeed(f)),
-    ...Object.values(extProxyFeeds).map((f) => loadGenericProxyFeed(f)),
-    loadIpv6CidrFeed('spamhausDropV6'),
-    loadIpv6CidrFeed('x4bnetVpnV6'),
-    loadIpv6CidrFeed('globalDcV6'),
+    loadC2Intel30dFeed(),
   ]);
 }
 
 export async function warmWave2B() {
   await Promise.allSettled([
+    loadGenericIpFeed(torAllNodesFeed),
+    loadIpv6CidrFeed('spamhausDropV6'),
+    loadIpv6CidrFeed('x4bnetVpnV6'),
+    loadIpv6CidrFeed('globalDcV6'),
+    ...Object.values(extProxyFeeds).map((f) => loadGenericProxyFeed(f)),
+    loadRiseupVpnFeed(),
+    loadTailscaleDerpFeed(),
+    loadIpcatFeed(),
+    loadOfficialCloudFeed('gcpCloud'),
+    loadOfficialCloudFeed('oracleCloud'),
+    loadOfficialCloudFeed('digitalOcean'),
     loadDshieldTop20Feed(),
+  ]);
+}
+
+export async function warmWave2C() {
+  await Promise.allSettled([
     ...Object.keys(crawlerFeeds).map((k) => loadCrawlerFeed(k)),
     ...Object.keys(whitelistInfraFeeds).map((k) => loadWhitelistInfraFeed(k)),
   ]);
 }
 
 export async function warmExtendedFeeds() {
-  await Promise.allSettled([warmWave2A(), warmWave2B()]);
+  await Promise.allSettled([warmWave2A(), warmWave2B(), warmWave2C()]);
 }
 
 export function warmThreatFeeds() {
@@ -1379,7 +1790,6 @@ export function warmThreatFeeds() {
     ...Object.values(proxyFeeds).map((f) => loadGenericProxyFeed(f)),
     ...Object.keys(cidrFeeds).map((k) => loadCidrFeed(k)),
     ...Object.values(bucketedCidrFeeds).map((f) => loadGenericBucketedCidrFeed(f)),
-    loadIpcatFeed(),
     loadMullvadFeed(),
     loadNordVpnFeed(),
     loadIvpnFeed(),
@@ -1489,7 +1899,7 @@ function analyzeSubnetContamination(ip, loadedThreatFeeds, proxyListFeeds, vpnFe
   };
 }
 
-export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B = true } = {}) {
+export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B = true, includeWave2C = true } = {}) {
   const wave1Promise = Promise.all([
     loadGenericIpFeed(ipFeeds.torExit),
     loadGenericIpFeed(ipFeeds.blocklistDe),
@@ -1509,11 +1919,11 @@ export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B
     loadCidrFeed('x4bnetVpn'),
     loadGenericBucketedCidrFeed(bucketedCidrFeeds.globalDcCidr),
     loadGenericBucketedCidrFeed(bucketedCidrFeeds.fireholL2),
-    loadIpcatFeed(),
   ]);
 
   const wave2APromise = includeWave2A ? warmWave2A() : Promise.resolve();
   const wave2BPromise = includeWave2B ? warmWave2B() : Promise.resolve();
+  const wave2CPromise = includeWave2C ? warmWave2C() : Promise.resolve();
 
   const [
     [
@@ -1535,21 +1945,21 @@ export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B
       x4bnetVpnEntries,
       globalDcIndex,
       fireholL2Index,
-      ipcatIndex,
     ],
-  ] = await Promise.all([wave1Promise, wave2APromise, wave2BPromise]);
+  ] = await Promise.all([wave1Promise, wave2APromise, wave2BPromise, wave2CPromise]);
 
   const ipLower = ip.toLowerCase();
   const isV6 = isIPv6(ip);
   const isWarpRange = ipLower.startsWith('104.28.') || /^2a09:bac[0-7]:/i.test(ipLower);
 
-  // IPv4 + IPv6 unified Blacklist / Threat / VPN / DC matching
+  // IPv4 + IPv6 unified Blacklist / Threat / VPN / DC / Official Cloud matching
   const spamhausDropMatch = isV6
     ? matchLazyIpv6CidrIndex(ip, ipv6CidrFeeds.spamhausDropV6.index)
     : matchCidrList(ip, spamhausDropEntries);
   const fireholL1Match = matchCidrList(ip, fireholL1Entries);
   const fireholL2Match = matchBucketedCidrIndex(ip, fireholL2Index);
   const fireholL3Match = matchBucketedCidrIndex(ip, extBucketedCidrFeeds.fireholL3.index);
+  const fireholL4Match = binarySearchSortedIpv4CidrBlob(fireholLevel4Feed.text, ip);
   const fireholWebserverMatch = matchBucketedCidrIndex(ip, extBucketedCidrFeeds.fireholWebserver.index);
   const fireholWebclientMatch = matchBucketedCidrIndex(ip, extBucketedCidrFeeds.fireholWebclient.index);
   const fireholAbusers30dMatch = binarySearchSortedIpv4CidrBlob(fireholAbusers30dFeed.text, ip);
@@ -1560,9 +1970,14 @@ export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B
   const globalDcMatch = isV6
     ? matchLazyIpv6CidrIndex(ip, ipv6CidrFeeds.globalDcV6.index)
     : matchBucketedCidrIndex(ip, globalDcIndex);
-  const ipcatMatch = matchIpcatIndex(ip, ipcatIndex);
+  const ipcatMatch = matchIpcatIndex(ip, ipcatFeed.index);
+  const officialCloudMatch =
+    matchCloudRegionIndex(ip, officialCloudFeeds.gcpCloud.index, officialCloudFeeds.gcpCloud.provider) ||
+    matchCloudRegionIndex(ip, officialCloudFeeds.oracleCloud.index, officialCloudFeeds.oracleCloud.provider) ||
+    matchCloudRegionIndex(ip, officialCloudFeeds.digitalOcean.index, officialCloudFeeds.digitalOcean.provider) ||
+    null;
 
-  // Official Crawlers Whitelist (8 official registries)
+  // Official Crawlers Whitelist (9 official registries)
   let verifiedCrawlerMatch = null;
   for (const feed of Object.values(crawlerFeeds)) {
     const m = matchDualStackFeed(ip, feed);
@@ -1572,10 +1987,12 @@ export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B
     }
   }
 
-  // Official CDN & Platform Whitelist (excluding Cloudflare WARP VPN egress)
+  // Official CDN, Platform, Payment & Monitoring Whitelist (excluding Cloudflare WARP VPN egress & GCP customer VMs)
   const officialInfraMatches = [];
   for (const [key, feed] of Object.entries(whitelistInfraFeeds)) {
     if ((key === 'cloudflareV4' || key === 'cloudflareV6') && isWarpRange) continue;
+    // Per Google's official IP-range specification: first-party Google services = goog.json minus cloud.json (customer VMs)
+    if (key === 'googleFirstParty' && officialCloudMatch?.provider === 'Google Cloud (GCP)') continue;
     const m = matchDualStackFeed(ip, feed);
     if (m) {
       officialInfraMatches.push({
@@ -1590,12 +2007,16 @@ export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B
   const mullvadMatch = mullvadLoaded.byIp.get(ipLower) || null;
   const nordvpnMatch = nordvpnLoaded.byIp.get(ip) || null;
   const ivpnMatch = ivpnLoaded.byIp.get(ip) || null;
+  const riseupMatch = riseupVpnFeed.byIp.get(ip) || null;
+  const tailscaleDerpMatch = tailscaleDerpFeed.byIp.get(ipLower) || null;
+  const c2IntelIoc = c2Intel30dFeed.byIp.get(ip) || null;
 
   const openProxyMatch =
     findOpenProxyInUrlBlob(monosans.blob, ip, 'Monosans') ||
     findOpenProxyInUrlBlob(proxifly.blob, ip, 'Proxifly') ||
     findOpenProxyInHostPortBlob(extProxyFeeds.jetkai.blob, ip, 'JetKai') ||
     findOpenProxyInHostPortBlob(extProxyFeeds.proxyScrape.blob, ip, 'ProxyScrape') ||
+    findOpenProxyInHostPortBlob(extProxyFeeds.speedxSocks5.blob, ip, 'TheSpeedX', 'SOCKS5') ||
     (blobHasIp(fireholSocks30d.blob, ip) ? { protocol: 'SOCKS', port: null, source: 'FireHOL-SOCKS30d' } : null) ||
     (blobHasIp(extProxyFeeds.fireholSslProxies30d.blob, ip) ? { protocol: 'HTTPS/SSL', port: null, source: 'FireHOL-SSL30d' } : null) ||
     null;
@@ -1608,11 +2029,13 @@ export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B
     ipsum,
     greenSnow,
     feodoC2,
+    extIpFeeds.romain40k,
     extIpFeeds.threatviewHigh,
     extIpFeeds.binaryDefense,
     extIpFeeds.bruteforceBlocker,
     extIpFeeds.cybercrime,
-    extIpFeeds.torAllNodes,
+    extIpFeeds.criticalPathCompromised,
+    torAllNodesFeed,
   ];
   const loadedProxyFeeds = [
     monosans,
@@ -1621,8 +2044,9 @@ export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B
     extProxyFeeds.fireholSslProxies30d,
     extProxyFeeds.jetkai,
     extProxyFeeds.proxyScrape,
+    extProxyFeeds.speedxSocks5,
   ];
-  const loadedVpnFeeds = [mullvadLoaded, nordvpnLoaded, ivpnLoaded];
+  const loadedVpnFeeds = [mullvadLoaded, nordvpnLoaded, ivpnLoaded, riseupVpnFeed, tailscaleDerpFeed];
   const subnetContamination = analyzeSubnetContamination(
     ip,
     loadedThreatFeeds,
@@ -1638,42 +2062,61 @@ export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B
     fireholSocks30d.count +
     extProxyFeeds.fireholSslProxies30d.count +
     extProxyFeeds.jetkai.count +
-    extProxyFeeds.proxyScrape.count;
-  const officialVpnTotalCount = mullvadLoaded.byIp.size + nordvpnLoaded.byIp.size + ivpnLoaded.byIp.size;
+    extProxyFeeds.proxyScrape.count +
+    extProxyFeeds.speedxSocks5.count;
+  const officialVpnTotalCount =
+    mullvadLoaded.byIp.size +
+    nordvpnLoaded.byIp.size +
+    ivpnLoaded.byIp.size +
+    riseupVpnFeed.byIp.size +
+    tailscaleDerpFeed.byIp.size;
   const globalDcV4Count = globalDcIndex?.count || 0;
   const globalDcV6Count = ipv6CidrFeeds.globalDcV6.index?.count || 0;
   const x4bnetVpnV6Count = ipv6CidrFeeds.x4bnetVpnV6.index?.count || 0;
   const spamhausDropV6Count = ipv6CidrFeeds.spamhausDropV6.index?.count || 0;
   const fireholL2Count = fireholL2Index?.count || 0;
   const fireholL3Count = extBucketedCidrFeeds.fireholL3.index?.count || 0;
+  const fireholL4Count = fireholLevel4Feed.count;
   const fireholWebserverCount = extBucketedCidrFeeds.fireholWebserver.index?.count || 0;
   const fireholWebclientCount = extBucketedCidrFeeds.fireholWebclient.index?.count || 0;
   const fireholAbusers30dCount = fireholAbusers30dFeed.count;
   const dshieldTop20Count = dshieldTop20Feed.entries.length;
-  const ipcatCount = ipcatIndex?.count || 0;
+  const ipcatCount = ipcatFeed.index?.count || 0;
+  const officialCloudCount =
+    (officialCloudFeeds.gcpCloud.index?.count || 0) +
+    (officialCloudFeeds.oracleCloud.index?.count || 0) +
+    (officialCloudFeeds.digitalOcean.index?.count || 0);
   const crawlerTotalCount = Object.values(crawlerFeeds).reduce((acc, f) => acc + f.count, 0);
   const whitelistInfraTotalCount = Object.values(whitelistInfraFeeds).reduce((acc, f) => acc + f.count, 0);
   const abuseipdbS100Count = abuseipdbS100Feed.count;
-  const sfs30dCount = extIpFeeds.stopforumspam30d.count;
+  const sfs180dCount = stopforumspam180dFeed.count;
+  const romain40kCount = extIpFeeds.romain40k.count;
+  const criticalPathCount = extIpFeeds.criticalPathCompromised.count;
+  const c2IntelCount = c2Intel30dFeed.count;
   const cleantalk30dCount = extIpFeeds.cleantalk30d.count;
   const threatviewCount = extIpFeeds.threatviewHigh.count;
   const binaryDefenseCount = extIpFeeds.binaryDefense.count;
   const bruteforceBlockerCount = extIpFeeds.bruteforceBlocker.count;
   const botScout30dCount = extIpFeeds.botScout30d.count;
   const cybercrimeCount = extIpFeeds.cybercrime.count;
-  const torAllNodesCount = extIpFeeds.torAllNodes.count;
+  const torAllNodesCount = torAllNodesFeed.count;
+  const stopforumspam180dListed = binarySearchSortedIpv4Blob(stopforumspam180dFeed.text, ip);
 
   return {
     torExitListed: blobHasIp(torExit.blob, ip),
-    torRelayListed: blobHasIp(extIpFeeds.torAllNodes.blob, ip),
+    torRelayListed: blobHasIp(torAllNodesFeed.blob, ip),
     blocklistDeActiveAttacker: blobHasIp(blocklistDe.blob, ip),
     cinsArmyThreatActor: blobHasIp(cinsArmy.blob, ip),
     emergingThreatsCompromised: blobHasIp(emergingThreats.blob, ip),
     ipsumListed: blobHasIp(ipsum.blob, ip),
     greenSnowAttacker: blobHasIp(greenSnow.blob, ip),
     feodoBotnetC2: blobHasIp(feodoC2.blob, ip),
+    c2Intel: c2IntelIoc ? { listed: true, ioc: c2IntelIoc } : { listed: false, ioc: null },
     abuseipdbS100Listed: binarySearchSortedIpv4Blob(abuseipdbS100Feed.text, ip),
-    stopforumspam30dListed: blobHasIp(extIpFeeds.stopforumspam30d.blob, ip),
+    stopforumspam180dListed,
+    stopforumspam30dListed: stopforumspam180dListed,
+    romain40kListed: blobHasIp(extIpFeeds.romain40k.blob, ip),
+    criticalPathCompromisedListed: blobHasIp(extIpFeeds.criticalPathCompromised.blob, ip),
     cleantalk30dListed: blobHasIp(extIpFeeds.cleantalk30d.blob, ip),
     threatviewListed: blobHasIp(extIpFeeds.threatviewHigh.blob, ip),
     binaryDefenseListed: blobHasIp(extIpFeeds.binaryDefense.blob, ip),
@@ -1686,6 +2129,7 @@ export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B
     fireholL1: fireholL1Match ? { listed: true, cidr: fireholL1Match.cidr } : { listed: false, cidr: null },
     fireholL2: fireholL2Match ? { listed: true, cidr: fireholL2Match.cidr } : { listed: false, cidr: null },
     fireholL3: fireholL3Match ? { listed: true, cidr: fireholL3Match.cidr } : { listed: false, cidr: null },
+    fireholL4: fireholL4Match ? { listed: true, cidr: fireholL4Match.cidr } : { listed: false, cidr: null },
     fireholWebserver: fireholWebserverMatch ? { listed: true, cidr: fireholWebserverMatch.cidr } : { listed: false, cidr: null },
     fireholWebclient: fireholWebclientMatch ? { listed: true, cidr: fireholWebclientMatch.cidr } : { listed: false, cidr: null },
     fireholAbusers30d: fireholAbusers30dMatch ? { listed: true, cidr: fireholAbusers30dMatch.cidr } : { listed: false, cidr: null },
@@ -1695,6 +2139,7 @@ export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B
     ipcatDc: ipcatMatch
       ? { listed: true, vendor: ipcatMatch.vendor, range: ipcatMatch.range }
       : { listed: false, vendor: null, range: null },
+    officialCloud: officialCloudMatch || { listed: false, provider: null, region: null, cidr: null },
     verifiedCrawler: verifiedCrawlerMatch || { listed: false, bot: null, cidr: null },
     officialWhitelistInfra: officialInfraMatches,
     mullvadVpn: mullvadMatch
@@ -1704,6 +2149,12 @@ export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B
     ivpn: ivpnMatch
       ? { listed: true, ...ivpnMatch }
       : { listed: false, hostname: null, provider: null, type: null, city: null },
+    riseupVpn: riseupMatch
+      ? { listed: true, ...riseupMatch }
+      : { listed: false, hostname: null, provider: null, location: null },
+    tailscaleDerp: tailscaleDerpMatch
+      ? { listed: true, ...tailscaleDerpMatch }
+      : { listed: false, hostname: null, provider: null, regionCode: null, regionName: null },
     openProxy: openProxyMatch
       ? { listed: true, ...openProxyMatch }
       : { listed: false, protocol: null, port: null, source: null },
@@ -1718,9 +2169,13 @@ export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B
       ipsumCount: ipsum.count,
       greenSnowCount: greenSnow.count,
       feodoC2Count: feodoC2.count,
+      c2IntelCount,
       abuseipdbS100Count,
       fireholAbusers30dCount,
-      stopforumspam30dCount: sfs30dCount,
+      stopforumspam180dCount: sfs180dCount,
+      stopforumspam30dCount: sfs180dCount,
+      romain40kCount,
+      criticalPathCount,
       cleantalk30dCount,
       threatviewCount,
       binaryDefenseCount,
@@ -1731,6 +2186,7 @@ export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B
       fireholL1Count: fireholL1Entries.length,
       fireholL2Count,
       fireholL3Count,
+      fireholL4Count,
       fireholWebserverCount,
       fireholWebclientCount,
       dshieldTop20Count,
@@ -1738,11 +2194,14 @@ export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B
       x4bnetDcCount: globalDcV4Count + globalDcV6Count,
       globalDcV6Count,
       ipcatDcCount: ipcatCount,
+      officialCloudCount,
       crawlerCount: crawlerTotalCount,
       whitelistInfraCount: whitelistInfraTotalCount,
       mullvadCount: mullvadLoaded.byIp.size,
       nordVpnCount: nordvpnLoaded.byIp.size,
       ivpnCount: ivpnLoaded.byIp.size,
+      riseupVpnCount: riseupVpnFeed.byIp.size,
+      tailscaleDerpCount: tailscaleDerpFeed.byIp.size,
       officialVpnCount: officialVpnTotalCount,
       openProxyCount: openProxyTotalCount,
       totalEntries:
@@ -1754,9 +2213,12 @@ export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B
         ipsum.count +
         greenSnow.count +
         feodoC2.count +
+        c2IntelCount +
         abuseipdbS100Count +
         fireholAbusers30dCount +
-        sfs30dCount +
+        sfs180dCount +
+        romain40kCount +
+        criticalPathCount +
         cleantalk30dCount +
         threatviewCount +
         binaryDefenseCount +
@@ -1768,6 +2230,7 @@ export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B
         fireholL1Entries.length +
         fireholL2Count +
         fireholL3Count +
+        fireholL4Count +
         fireholWebserverCount +
         fireholWebclientCount +
         dshieldTop20Count +
@@ -1776,6 +2239,7 @@ export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B
         globalDcV4Count +
         globalDcV6Count +
         ipcatCount +
+        officialCloudCount +
         crawlerTotalCount +
         whitelistInfraTotalCount +
         officialVpnTotalCount +
@@ -1787,16 +2251,20 @@ export async function checkThreatFeeds(ip, { includeWave2A = true, includeWave2B
 export function getFeedSummary() {
   return {
     torExit: { count: ipFeeds.torExit.count, updatedAt: ipFeeds.torExit.updatedAt },
-    torAllNodes: { count: extIpFeeds.torAllNodes.count, updatedAt: extIpFeeds.torAllNodes.updatedAt },
+    torAllNodes: { count: torAllNodesFeed.count, updatedAt: torAllNodesFeed.updatedAt },
     blocklistDe: { count: ipFeeds.blocklistDe.count, updatedAt: ipFeeds.blocklistDe.updatedAt },
     cinsArmy: { count: ipFeeds.cinsArmy.count, updatedAt: ipFeeds.cinsArmy.updatedAt },
     emergingThreats: { count: ipFeeds.emergingThreats.count, updatedAt: ipFeeds.emergingThreats.updatedAt },
     ipsum: { count: ipFeeds.ipsum.count, updatedAt: ipFeeds.ipsum.updatedAt },
     greenSnow: { count: ipFeeds.greenSnow.count, updatedAt: ipFeeds.greenSnow.updatedAt },
     feodoC2: { count: ipFeeds.feodoC2.count, updatedAt: ipFeeds.feodoC2.updatedAt },
+    c2Intel: { count: c2Intel30dFeed.count, updatedAt: c2Intel30dFeed.updatedAt },
     abuseipdbS100: { count: abuseipdbS100Feed.count, updatedAt: abuseipdbS100Feed.updatedAt },
     fireholAbusers30d: { count: fireholAbusers30dFeed.count, updatedAt: fireholAbusers30dFeed.updatedAt },
-    stopforumspam30d: { count: extIpFeeds.stopforumspam30d.count, updatedAt: extIpFeeds.stopforumspam30d.updatedAt },
+    fireholL4: { count: fireholLevel4Feed.count, updatedAt: fireholLevel4Feed.updatedAt },
+    stopforumspam180d: { count: stopforumspam180dFeed.count, updatedAt: stopforumspam180dFeed.updatedAt },
+    romain40k: { count: extIpFeeds.romain40k.count, updatedAt: extIpFeeds.romain40k.updatedAt },
+    criticalPathCompromised: { count: extIpFeeds.criticalPathCompromised.count, updatedAt: extIpFeeds.criticalPathCompromised.updatedAt },
     cleantalk30d: { count: extIpFeeds.cleantalk30d.count, updatedAt: extIpFeeds.cleantalk30d.updatedAt },
     threatviewHigh: { count: extIpFeeds.threatviewHigh.count, updatedAt: extIpFeeds.threatviewHigh.updatedAt },
     binaryDefense: { count: extIpFeeds.binaryDefense.count, updatedAt: extIpFeeds.binaryDefense.updatedAt },
@@ -1813,11 +2281,19 @@ export function getFeedSummary() {
     x4bnetVpn: { count: cidrFeeds.x4bnetVpn.entries.length + (ipv6CidrFeeds.x4bnetVpnV6.index?.count || 0), updatedAt: cidrFeeds.x4bnetVpn.updatedAt },
     globalDcCidr: { count: (bucketedCidrFeeds.globalDcCidr.index?.count || 0) + (ipv6CidrFeeds.globalDcV6.index?.count || 0), updatedAt: bucketedCidrFeeds.globalDcCidr.updatedAt },
     ipcatDc: { count: ipcatFeed.index?.count || 0, updatedAt: ipcatFeed.updatedAt },
+    officialCloud: {
+      count:
+        (officialCloudFeeds.gcpCloud.index?.count || 0) +
+        (officialCloudFeeds.oracleCloud.index?.count || 0) +
+        (officialCloudFeeds.digitalOcean.index?.count || 0),
+    },
     verifiedCrawlers: { count: Object.values(crawlerFeeds).reduce((acc, f) => acc + f.count, 0) },
     whitelistInfra: { count: Object.values(whitelistInfraFeeds).reduce((acc, f) => acc + f.count, 0) },
     mullvad: { count: mullvadFeed.byIp.size, updatedAt: mullvadFeed.updatedAt },
     nordVpn: { count: nordvpnFeed.byIp.size, updatedAt: nordvpnFeed.updatedAt },
     ivpn: { count: ivpnFeed.byIp.size, updatedAt: ivpnFeed.updatedAt },
+    riseupVpn: { count: riseupVpnFeed.byIp.size, updatedAt: riseupVpnFeed.updatedAt },
+    tailscaleDerp: { count: tailscaleDerpFeed.byIp.size, updatedAt: tailscaleDerpFeed.updatedAt },
     openProxies: {
       count:
         proxyFeeds.monosans.count +
@@ -1825,7 +2301,8 @@ export function getFeedSummary() {
         proxyFeeds.fireholSocks30d.count +
         extProxyFeeds.fireholSslProxies30d.count +
         extProxyFeeds.jetkai.count +
-        extProxyFeeds.proxyScrape.count,
+        extProxyFeeds.proxyScrape.count +
+        extProxyFeeds.speedxSocks5.count,
     },
   };
 }

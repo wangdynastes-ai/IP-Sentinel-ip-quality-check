@@ -5,6 +5,9 @@ import {
   matchBucketedCidrIndex,
   parseIpcatCsv,
   matchIpcatIndex,
+  parseC2IntelCsv,
+  buildCloudRegionIndex,
+  matchCloudRegionIndex,
   ipv6ToBigInt,
   buildLazyIpv6CidrIndex,
   matchLazyIpv6CidrIndex,
@@ -152,4 +155,53 @@ test('binarySearchSortedIpv4CidrBlob matches sorted non-overlapping bare IPs and
   assert.equal(binarySearchSortedIpv4CidrBlob(netset, '1.10.32.0'), null);
   assert.equal(binarySearchSortedIpv4CidrBlob(netset, '45.62.101.1'), null);
   assert.equal(binarySearchSortedIpv4CidrBlob(netset, '8.8.8.8'), null);
+});
+
+test('parseC2IntelCsv extracts active C2 IPs, IOC descriptions, and /24 neighbor buckets', () => {
+  const csv = [
+    '#ip,ioc',
+    '1.117.74.144,Possible Cobaltstrike C2 IP',
+    '198.51.100.22,Sliver C2 Server',
+    'invalid-line',
+  ].join('\n');
+  const parsed = parseC2IntelCsv(csv);
+  assert.equal(parsed.count, 2);
+  assert.equal(parsed.byIp.get('1.117.74.144'), 'Possible Cobaltstrike C2 IP');
+  assert.equal(parsed.byIp.get('198.51.100.22'), 'Sliver C2 Server');
+  assert.equal(parsed.byPrefix24.get('198.51.100').length, 1);
+});
+
+test('buildCloudRegionIndex + matchCloudRegionIndex resolves longest-prefix IPv4 and lazy IPv6 cloud regions', () => {
+  const idx = buildCloudRegionIndex(
+    [
+      { cidr: '34.35.0.0/16', region: 'europe-west1' },
+      { cidr: '34.35.128.0/20', region: 'us-central1' },
+      { cidr: '40.233.0.0/19', region: 'mx-monterrey-1' },
+    ],
+    [{ cidr: '2600:1900:4000::/44', region: 'us-east4' }]
+  );
+  assert.equal(idx.count, 4);
+  assert.equal(idx.v6CompiledBuckets, null); // Lazy IPv6
+
+  // Longest-prefix tie-break picks /20 over /16
+  const hitSpecific = matchCloudRegionIndex('34.35.130.5', idx, 'Google Cloud (GCP)');
+  assert.deepEqual(hitSpecific, {
+    listed: true,
+    provider: 'Google Cloud (GCP)',
+    region: 'us-central1',
+    cidr: '34.35.128.0/20',
+  });
+
+  const hitParent = matchCloudRegionIndex('34.35.10.5', idx, 'Google Cloud (GCP)');
+  assert.equal(hitParent.region, 'europe-west1');
+
+  const hitV6 = matchCloudRegionIndex('2600:1900:4000:abcd::1', idx, 'Google Cloud (GCP)');
+  assert.deepEqual(hitV6, {
+    listed: true,
+    provider: 'Google Cloud (GCP)',
+    region: 'us-east4',
+    cidr: '2600:1900:4000::/44',
+  });
+
+  assert.equal(matchCloudRegionIndex('8.8.8.8', idx, 'Google Cloud (GCP)'), null);
 });

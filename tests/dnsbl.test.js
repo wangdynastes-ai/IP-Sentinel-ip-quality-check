@@ -8,6 +8,7 @@ import {
   interpretDnsblCodes,
   interpretDnsblResponse,
   interpretDnswlResponse,
+  interpretMailspikeWlResponse,
 } from '../server/services/doh.js';
 
 const spfblZone = DNSBL_ZONES.find((z) => z.zone === 'dnsbl.spfbl.net');
@@ -254,4 +255,44 @@ test('interpretDnswlResponse parses DNSWL.org categories/trust levels and reject
   const notListed = interpretDnswlResponse({ dohData: { Status: 3 } });
   assert.equal(notListed.listed, false);
   assert.equal(notListed.status, 'not_listed');
+});
+
+test('interpretMailspikeWlResponse parses H2–H5 whitelist codes, rejects H0/H1/rate-limit/unknown codes', () => {
+  const h3 = interpretMailspikeWlResponse({
+    dohData: { Status: 0, Answer: [{ type: 1, data: '127.0.0.18' }] },
+  });
+  assert.equal(h3.listed, true);
+  assert.equal(h3.status, 'whitelisted');
+  assert.equal(h3.grade, 'H3');
+  assert.equal(h3.trust, 'high');
+  assert.equal(h3.rawCode, '127.0.0.18');
+
+  const h2 = interpretMailspikeWlResponse({
+    dohData: { Status: 0, Answer: [{ type: 1, data: '127.0.0.17' }] },
+  });
+  assert.equal(h2.listed, true);
+  assert.equal(h2.grade, 'H2');
+  assert.equal(h2.trust, 'medium');
+
+  const neutralH1 = interpretMailspikeWlResponse({
+    dohData: { Status: 0, Answer: [{ type: 1, data: '127.0.0.16' }] },
+  });
+  assert.equal(neutralH1.listed, false);
+  assert.equal(neutralH1.status, 'not_listed');
+
+  const blocked = interpretMailspikeWlResponse({
+    dohData: { Status: 0, Answer: [{ type: 1, data: '127.255.255.254' }] },
+  });
+  assert.equal(blocked.listed, false);
+  assert.equal(blocked.status, 'query_error');
+
+  const unknown = interpretMailspikeWlResponse({
+    dohData: { Status: 0, Answer: [{ type: 1, data: '127.0.0.99' }] },
+  });
+  assert.equal(unknown.listed, false);
+  assert.equal(unknown.status, 'unknown_code');
+
+  const nx = interpretMailspikeWlResponse({ dohData: { Status: 3 } });
+  assert.equal(nx.listed, false);
+  assert.equal(nx.status, 'not_listed');
 });
