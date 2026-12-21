@@ -288,3 +288,20 @@ test('Unknown ASN classification via IPcat Named Datacenter and RIPEstat BGP Top
   assert.equal(unknownMajorCarrier.isResidential, true);
   assert.equal(unknownMajorCarrier.residentialSpoofed, false);
 });
+
+test('Verified Official Crawlers (Googlebot, Bingbot, OpenAI GPTBot) are classified as crawler with 99% confidence, not generic datacenter', () => {
+  const gbot = classifyIpType({
+    ip: '66.249.66.1',
+    asn: 'AS15169',
+    ptr: 'crawl-66-249-66-1.googlebot.com',
+    orgText: 'Google LLC',
+    ipApi: { hosting: true },
+    feedsRes: { verifiedCrawler: { listed: true, bot: 'Googlebot', cidr: '66.249.64.0/19' } },
+  });
+  assert.equal(gbot.code, 'crawler');
+  assert.equal(gbot.isCrawler, true);
+  assert.equal(gbot.isDatacenter, false);
+  assert.equal(gbot.vendor, 'Googlebot');
+  assert.equal(gbot.confidence, 99);
+  assert.equal(gbot.ispStructure.code, 'verified_crawler');
+});

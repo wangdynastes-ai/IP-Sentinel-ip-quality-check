@@ -327,3 +327,32 @@ test('Single-Weak-Signal Guard downgrades isolated ipApi.proxy=true on verified 
   assert.equal(dcProxy.isProxy, true);
   assert.equal(dcProxy.proxyRiskLevel, 'high');
 });
+
+test('Verified Official Crawler is exempt from false proxy flags, while Tor Full Network Relay is detected at 97% confidence', () => {
+  const botType = classifyIpType({
+    ip: '66.249.66.1',
+    asn: 'AS15169',
+    ptr: 'crawl-66-249-66-1.googlebot.com',
+    feedsRes: { verifiedCrawler: { listed: true, bot: 'Googlebot', cidr: '66.249.64.0/19' } },
+  });
+  const botAnon = evaluateAnonymity({
+    ip: '66.249.66.1',
+    asn: 'AS15169',
+    ipType: botType,
+    ipApi: { proxy: true, hosting: true },
+  });
+  assert.equal(botAnon.isAnonymous, false);
+  assert.equal(botAnon.proxyRiskLevel, 'low');
+
+  const torRelay = evaluateAnonymity({
+    ip: '198.51.100.200',
+    asn: 'AS24940',
+    ipType: { isDatacenter: true },
+    feedsRes: { torExitListed: false, torRelayListed: true },
+  });
+  assert.equal(torRelay.isTor, true);
+  assert.equal(torRelay.isAnonymous, true);
+  assert.equal(torRelay.confidence, 97);
+  assert.equal(torRelay.proxyRiskLevel, 'confirmed');
+  assert.ok(torRelay.evidence.some((e) => e.includes('Tor Full Network Relay')));
+});

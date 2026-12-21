@@ -1,4 +1,5 @@
 import { analyzeTarget, checkSpecialIp } from '../server/services/analyzer.js';
+import { areExtendedFeedsWarm, warmExtendedFeeds } from '../server/services/feeds.js';
 import { bt, normalizeLang } from '../server/services/i18n.js';
 import { isIP } from '../server/services/ipUtils.js';
 import { fetchIpApi } from '../server/services/providers.js';
@@ -171,6 +172,10 @@ async function handleApi(request, env, ctx) {
 
   if (pathname === '/api/self') {
     const ip = (request.headers.get('cf-connecting-ip') || '').trim() || null;
+    // Pre-warm Wave 2 extended databases using /api/self's own fresh 50-subrequest Worker quota (zero added latency)
+    if (!areExtendedFeedsWarm()) {
+      ctx.waitUntil(warmExtendedFeeds());
+    }
     return jsonResponse({
       ok: true,
       ip,
@@ -233,7 +238,7 @@ async function handleApi(request, env, ctx) {
 
     const cache = caches.default;
     const cacheKey = new Request(
-      `https://ip-sentinel-cache.local/analyze-v38?target=${encodeURIComponent(target.toLowerCase())}&lang=${encodeURIComponent(lang)}`
+      `https://ip-sentinel-cache.local/analyze-v39?target=${encodeURIComponent(target.toLowerCase())}&lang=${encodeURIComponent(lang)}`
     );
 
     if (!fresh) {

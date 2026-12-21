@@ -1,6 +1,6 @@
 {
   "name": "ip-sentinel",
-  "version": "3.7.0",
+  "version": "3.8.0",
   "description": "Self-hosted IP reputation, type, leak and threat-intelligence checker (purity score, proxy/VPN/Tor, abuse, DNSBL, WebRTC/DNS/IPv6 leak tests).",
   "license": "GPL-3.0",
   "private": true,

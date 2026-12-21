@@ -5,6 +5,10 @@ import {
   matchBucketedCidrIndex,
   parseIpcatCsv,
   matchIpcatIndex,
+  ipv6ToBigInt,
+  buildLazyIpv6CidrIndex,
+  matchLazyIpv6CidrIndex,
+  binarySearchSortedIpv4Blob,
 } from '../server/services/feeds.js';
 
 test('buildBucketedCidrIndex + matchBucketedCidrIndex matches /8, /16, /24, /32 CIDRs accurately and ignores comments', () => {
@@ -71,4 +75,56 @@ test('parseIpcatCsv + matchIpcatIndex binary-searches named datacenter ranges in
   // Outside all ranges
   assert.equal(matchIpcatIndex('73.15.22.10', idx), null);
   assert.equal(matchIpcatIndex('2001:4860:4860::8888', idx), null);
+});
+
+test('ipv6ToBigInt + buildLazyIpv6CidrIndex + matchLazyIpv6CidrIndex accurately matches IPv6 DROP/VPN/DC CIDRs', () => {
+  assert.equal(ipv6ToBigInt('::1'), 1n);
+  assert.equal(ipv6ToBigInt('2001:4860:4860::8888') > 0n, true);
+  assert.equal(ipv6ToBigInt('not-an-ip'), null);
+
+  const sampleV6 = [
+    '; Spamhaus DROPv6 sample',
+    '# comment',
+    '2001:678:254::/48 ; SBL697648',
+    '2a09:bac0::/29',
+    '2606:4700::/32',
+  ].join('\n');
+
+  const idx = buildLazyIpv6CidrIndex(sampleV6);
+  assert.equal(idx.count, 3);
+  assert.equal(idx.rawBuckets, null); // Lazy: not parsed before first IPv6 query
+
+  const hitDrop = matchLazyIpv6CidrIndex('2001:678:254:abcd::1', idx);
+  assert.deepEqual(hitDrop, { cidr: '2001:678:254::/48', meta: 'SBL697648' });
+
+  const hitWarp = matchLazyIpv6CidrIndex('2a09:bac5:1234::99', idx);
+  assert.equal(hitWarp.cidr, '2a09:bac0::/29');
+
+  assert.equal(matchLazyIpv6CidrIndex('2001:4860:4860::8888', idx), null);
+  assert.equal(matchLazyIpv6CidrIndex('8.8.8.8', idx), null);
+});
+
+test('binarySearchSortedIpv4Blob locates first, middle, and last IPs in O(log N) and returns false on misses', () => {
+  const sortedBlob = [
+    '# AbuseIPDB 100% sample',
+    '# Number of ips: 6',
+    '1.0.164.165      # TH  AS23969   TOT',
+    '1.1.220.166      # CN  AS4134    ChinaNet',
+    '45.62.100.20     # US  AS25820   IT7',
+    '101.100.176.199  # SG  AS56300   MyRepublic',
+    '198.51.100.42    # US  AS64496   Test',
+    '223.255.145.104  # HK  AS12345   Last',
+  ].join('\n');
+
+  assert.equal(binarySearchSortedIpv4Blob(sortedBlob, '1.0.164.165'), true);
+  assert.equal(binarySearchSortedIpv4Blob(sortedBlob, '45.62.100.20'), true);
+  assert.equal(binarySearchSortedIpv4Blob(sortedBlob, '101.100.176.199'), true);
+  assert.equal(binarySearchSortedIpv4Blob(sortedBlob, '223.255.145.104'), true);
+
+  // Boundary misses
+  assert.equal(binarySearchSortedIpv4Blob(sortedBlob, '1.0.0.1'), false);
+  assert.equal(binarySearchSortedIpv4Blob(sortedBlob, '8.8.8.8'), false);
+  assert.equal(binarySearchSortedIpv4Blob(sortedBlob, '101.100.176.198'), false);
+  assert.equal(binarySearchSortedIpv4Blob(sortedBlob, '101.100.176.200'), false);
+  assert.equal(binarySearchSortedIpv4Blob(sortedBlob, '223.255.255.254'), false);
 });
