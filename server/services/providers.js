@@ -107,7 +107,7 @@ export async function fetchPeeringDbAsn(asnRaw) {
   const started = Date.now();
   try {
     const res = await fetch(`https://www.peeringdb.com/api/net?asn=${encodeURIComponent(num)}`, {
-      headers: { Accept: 'application/json', 'User-Agent': 'IP-Sentinel/3.6' },
+      headers: { Accept: 'application/json', 'User-Agent': 'IP-Sentinel/3.7' },
       cf: { cacheTtl: 43200, cacheEverything: true },
       signal: AbortSignal.timeout(4000),
     });
@@ -132,6 +132,117 @@ export async function fetchPeeringDbAsn(asnRaw) {
     peeringDbCache.set(num, { ts: Date.now(), data });
     if (peeringDbCache.size > 500) {
       peeringDbCache.delete(peeringDbCache.keys().next().value);
+    }
+    return { ok: true, status: 200, latencyMs, data, error: null };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      latencyMs: Date.now() - started,
+      data: null,
+      error: err.name === 'TimeoutError' || err.name === 'AbortError' ? 'Timeout' : err.message,
+    };
+  }
+}
+
+const asnTopologyCache = new Map();
+const ASN_TOPOLOGY_TTL_MS = 12 * 60 * 60 * 1000;
+
+/**
+ * Deep BGP topology profiler for unknown / unlisted ASNs using RIPEstat `announced-prefixes` + `asn-neighbours`.
+ * Reveals total announced IPv4 volume, /24 fragmentation ratio, stub-vs-carrier role, and upstream transit ASNs.
+ */
+export async function fetchRipeAsnTopology(asnRaw) {
+  const num = String(asnRaw || '').replace(/^AS/i, '').trim();
+  if (!/^\d+$/.test(num)) {
+    return { ok: false, skipped: true, latencyMs: 0, data: null, error: 'Invalid ASN' };
+  }
+  const cached = asnTopologyCache.get(num);
+  if (cached && Date.now() - cached.ts < ASN_TOPOLOGY_TTL_MS) {
+    return { ok: true, status: 200, latencyMs: 0, data: cached.data, error: null, cached: true };
+  }
+
+  const started = Date.now();
+  try {
+    const [prefRes, neighRes] = await Promise.all([
+      fetch(`https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS${encodeURIComponent(num)}`, {
+        headers: { Accept: 'application/json', 'User-Agent': 'IP-Sentinel/3.7' },
+        cf: { cacheTtl: 43200, cacheEverything: true },
+        signal: AbortSignal.timeout(4000),
+      }),
+      fetch(`https://stat.ripe.net/data/asn-neighbours/data.json?resource=AS${encodeURIComponent(num)}`, {
+        headers: { Accept: 'application/json', 'User-Agent': 'IP-Sentinel/3.7' },
+        cf: { cacheTtl: 43200, cacheEverything: true },
+        signal: AbortSignal.timeout(4000),
+      }),
+    ]);
+
+    const latencyMs = Date.now() - started;
+    if (!prefRes.ok && !neighRes.ok) {
+      return { ok: false, status: prefRes.status || neighRes.status, latencyMs, data: null, error: 'RIPEstat topology failed' };
+    }
+
+    const prefJson = prefRes.ok ? await prefRes.json().catch(() => null) : null;
+    const neighJson = neighRes.ok ? await neighRes.json().catch(() => null) : null;
+
+    const prefixes = (prefJson?.data?.prefixes || []).map((p) => String(p.prefix || ''));
+    let v4PrefixCount = 0;
+    let v6PrefixCount = 0;
+    let v4TotalIps = 0;
+    let slash24Count = 0;
+
+    for (const p of prefixes) {
+      if (!p) continue;
+      if (p.includes(':')) {
+        v6PrefixCount += 1;
+        continue;
+      }
+      const len = Number(p.split('/')[1]);
+      if (!Number.isNaN(len) && len >= 8 && len <= 32) {
+        v4PrefixCount += 1;
+        v4TotalIps += 2 ** (32 - len);
+        if (len >= 24) slash24Count += 1;
+      }
+    }
+
+    const slash24Ratio = v4PrefixCount > 0 ? Math.round((slash24Count * 100) / v4PrefixCount) : 0;
+    const counts = neighJson?.data?.neighbour_counts || {};
+    const leftNeighbours = Number(counts.left) || 0;
+    const rightNeighbours = Number(counts.right) || 0;
+    const uniqueNeighbours = Number(counts.unique) || 0;
+    const upstreamAsns = (neighJson?.data?.neighbours || [])
+      .filter((n) => n.type === 'left' && n.asn)
+      .map((n) => `AS${n.asn}`)
+      .slice(0, 16);
+
+    let profile = 'stub';
+    if (rightNeighbours >= 5 && v4TotalIps >= 65536) {
+      profile = 'major_carrier';
+    } else if (rightNeighbours === 0 && v4PrefixCount >= 4 && slash24Ratio >= 70) {
+      profile = 'fragmented_stub';
+    } else if (rightNeighbours === 0 && v4TotalIps > 0 && v4TotalIps <= 8192) {
+      profile = 'tiny_stub';
+    } else if (rightNeighbours >= 1 || v4TotalIps >= 32768) {
+      profile = 'regional_isp';
+    }
+
+    const data = {
+      asn: `AS${num}`,
+      v4PrefixCount,
+      v6PrefixCount,
+      v4TotalIps,
+      slash24Count,
+      slash24Ratio,
+      leftNeighbours,
+      rightNeighbours,
+      uniqueNeighbours,
+      upstreamAsns,
+      profile,
+    };
+
+    asnTopologyCache.set(num, { ts: Date.now(), data });
+    if (asnTopologyCache.size > 400) {
+      asnTopologyCache.delete(asnTopologyCache.keys().next().value);
     }
     return { ok: true, status: 200, latencyMs, data, error: null };
   } catch (err) {

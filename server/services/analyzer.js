@@ -1,5 +1,5 @@
 import { checkDnsbls, resolveDomainToIPs, reverseDns } from './doh.js';
-import { checkThreatFeeds } from './feeds.js';
+import { areFeedsWarm, checkThreatFeeds } from './feeds.js';
 import { bt, normalizeLang } from './i18n.js';
 import { isIP, isIPv4, isIPv6 } from './ipUtils.js';
 import {
@@ -16,6 +16,7 @@ import {
   fetchIpWhoIs,
   fetchPeeringDbAsn,
   fetchProxyCheck,
+  fetchRipeAsnTopology,
   fetchRipeNetworkInfo,
   fetchRipeRpki,
   fetchRipeWhois,
@@ -168,7 +169,7 @@ const PUBLIC_DNS_PTR_RE = /^(dns\d*|public\d*|resolver\d*|doh\d*|dot\d*|one\.one
 const PUBLIC_DNS_TEXT_RE = /\b(public[\s-]*dns|dns[\s-]*resolver|root-servers\.net|alidns|114dns|opendns|quad9|adguard-dns|nextdns|cleanbrowsing)\b/i;
 const ISP_INFRA_PTR_RE = /^(ns\d*[a-z]?|dns\d*|mx\d*|mail\d*|smtp\d*|gw\d*|core\d*|border\d*|router\d*|pe\d*|cr\d*|ae\d+|xe-\d|et-\d|be\d+)\./i;
 
-// Tier-1: Dedicated commercial VPN, enterprise SASE proxy, residential-proxy & privacy-hosting ASNs
+// Tier-1: Dedicated commercial VPN, enterprise SASE proxy, residential-proxy & privacy-hosting ASNs (70+)
 export const COMMERCIAL_VPN_ASNS = {
   // Major Commercial VPN Providers
   AS198093: 'Mullvad VPN',
@@ -184,6 +185,7 @@ export const COMMERCIAL_VPN_ASNS = {
   AS399629: 'Surfshark VPN',
   AS209854: 'Surfshark VPN',
   AS51852: 'Private Layer / AirVPN',
+  AS208294: 'AirVPN',
   AS202425: 'IP Volume / Commercial VPN',
   AS206264: 'Amarutu / CyberGhost VPN',
   AS394711: 'Limenet / Commercial VPN',
@@ -193,10 +195,23 @@ export const COMMERCIAL_VPN_ASNS = {
   AS199883: 'VyprVPN (Golden Frog)',
   AS394161: 'Opera VPN (SurfEasy)',
   AS30633: 'Hotspot Shield / AnchorFree',
-  AS396507: 'Aura / Hotspot Shield VPN',
+  AS396507: 'Aura / Hotspot Shield / TunnelBear VPN',
   AS205016: 'HideMyAss / Privax VPN',
   AS396356: 'Maxihost / Commercial VPN',
   AS147049: 'PacketHub / Commercial VPN',
+  AS394089: 'Windscribe VPN',
+  AS212109: 'Windscribe VPN',
+  AS206924: 'OVPN',
+  AS209847: 'AzireVPN',
+  AS43317: 'Hide.me VPN (eVenture)',
+  AS40627: 'TorGuard / VPNetworks',
+  AS40021: 'Astrill VPN',
+  AS210743: 'IVPN',
+  AS212913: 'PrivateVPN',
+  AS62217: 'VPN.ac',
+  AS49304: 'Perfect Privacy VPN',
+  AS22612: 'FastVPN / Namecheap',
+  AS208677: 'Mozilla / Commercial VPN',
   // Enterprise Cloud Proxy & SASE Gateways
   AS62044: 'Zscaler Cloud Proxy',
   AS22616: 'Zscaler Cloud Proxy',
@@ -206,11 +221,20 @@ export const COMMERCIAL_VPN_ASNS = {
   AS394380: 'Palo Alto Prisma Access',
   AS13150: 'Cato Networks SASE',
   AS36040: 'Forcepoint Cloud Proxy',
-  // Commercial Proxy Networks
+  AS395747: 'Cloudflare Zero Trust / Gateway',
+  AS209242: 'Cloudflare Spectrum / Proxy',
+  // Commercial Proxy Networks (Datacenter & Residential Proxy Brokers)
   AS398324: 'Bright Data / Luminati Proxy',
   AS399471: 'Bright Data Proxy Network',
   AS211252: 'Oxylabs / Smartproxy Network',
+  AS213035: 'Decodo / Smartproxy Network',
   AS207137: 'Webshare Proxy Network',
+  AS398705: 'NetNut Proxy Network',
+  AS211748: 'IPRoyal Proxy Network',
+  AS214943: 'SOAX Proxy Network',
+  AS396362: 'Rayobyte / BlazingSEO Proxy',
+  AS210558: 'ProxyRack Network',
+  AS209605: 'Proxy-Cheap / UAB Hosting',
   // Privacy / Bulletproof / VPN-Dedicated Hosters
   AS210644: 'AEZA / VPN Hosting',
   AS44477: 'Stark Industries / VPN Hosting',
@@ -220,6 +244,9 @@ export const COMMERCIAL_VPN_ASNS = {
   AS210083: 'Privex Privacy Hosting',
   AS203020: 'HostRoyale / Proxy Hosting',
   AS11878: 'Tzulo / VPN Hosting',
+  AS212027: 'Privacy / VPN Hosting',
+  AS49453: 'Global Layer / Leased Proxy Hosting',
+  AS50673: 'Serverius / Proxy Hosting',
 };
 
 // Tier-1.5: Ultra-high-density VPN reseller, airport & stealth proxy VPS ASNs (strict scrutiny)
@@ -247,6 +274,45 @@ export const ULTRA_PROXY_VPS_ASNS = new Set([
   'AS199524', // G-Core
   'AS49505', // Selectel
   'AS20473', // Vultr / Choopa
+  'AS47583', // Hostinger International
+  'AS204915', // Hostinger
+  'AS60404', // Liteserver
+  'AS59795', // Hosting4Real
+  'AS44050', // Petersburg Internet Network / PIN
+  'AS58061', // Scalaxy
+  'AS62904', // Eonix / IP Broker VPS
+  'AS20278', // Nexeon
+  'AS35913', // DediPath / Colocation
+  'AS397373', // FiberState
+  'AS138915', // Kaopu Cloud
+  'AS141039', // Akari Networks
+  'AS135377', // UCloud Intl
+  'AS209588', // FlyServers / VPS
+  'AS44812', // IPServer
+]);
+
+// Proxy-heavy upstream transit ASNs used to unmask unknown/obscure stub ASNs via RIPEstat BGP topology
+export const PROXY_HEAVY_UPSTREAM_ASNS = new Set([
+  'AS9009',   // M247
+  'AS3223',   // Voxility
+  'AS396998', // Path Network
+  'AS62240',  // Clouvider
+  'AS21859',  // Zenlayer
+  'AS44477',  // Stark Industries
+  'AS210644', // AEZA
+  'AS212238', // Datacamp
+  'AS60068',  // Datacamp
+  'AS137409', // GSL Networks
+  'AS49453',  // Global Layer
+  'AS50673',  // Serverius
+  'AS53667',  // FranTech / BuyVM
+  'AS202425', // IP Volume
+  'AS36352',  // ColoCrossing
+  'AS46844',  // Sharktech
+  'AS40676',  // Psychz
+  'AS147049', // PacketHub
+  'AS49981',  // WorldStream
+  'AS62904',  // Eonix
 ]);
 
 // Tier-2: High-tunnel-density mainstream VPS / Cloud ASNs (corroborated with PTR/port/broadcast/subnet signals)
@@ -269,6 +335,10 @@ export const HIGH_TUNNEL_VPS_ASNS = new Set([
   'AS202018', // UpCloud
   'AS197540', // Netcup
   'AS24961', // myLoc
+  'AS9370',  // Sakura Internet JP
+  'AS9371',  // Sakura Internet JP
+  'AS7506',  // GMO Internet JP
+  'AS139341', // ACE / Alibaba SG
 ]);
 
 // Authoritative B2B Transit / Wholesale / IP-Broker / Carrier-Backbone ASNs (NOT consumer home broadband)
@@ -291,25 +361,50 @@ export const TRANSIT_WHOLESALE_ASNS = {
   AS137409: 'GSL Networks (Wholesale / Hosting Transit)',
   AS3258: 'xTom (Hosting / Transit)',
   AS35916: 'Multacom (Colocation / Transit)',
+  AS5511: 'Orange OpenTransit (Wholesale Transit)',
+  AS4637: 'Telstra Global (Wholesale Transit)',
+  AS7473: 'Singtel Global Transit',
 };
 
-// Verified Major Consumer Home-Broadband Residential ISP ASNs
+// Verified Major Consumer Home-Broadband Residential ISP ASNs (130+ Global Consumer ISPs)
 export const VERIFIED_RESIDENTIAL_ISP_ASNS = new Set([
   // North America
-  'AS7922', 'AS7018', 'AS701', 'AS20115', 'AS10796', 'AS11427', 'AS22773', 'AS5650', 'AS209',
-  'AS16591', 'AS14593', 'AS6128', 'AS11351', 'AS812', 'AS577', 'AS852', 'AS6327', 'AS5769',
+  'AS7922', 'AS7015', 'AS33651', 'AS33659', 'AS7018', 'AS701', 'AS20115', 'AS20001', 'AS10796',
+  'AS11426', 'AS11427', 'AS12271', 'AS33363', 'AS22773', 'AS5650', 'AS209', 'AS22561', 'AS16591',
+  'AS14593', 'AS6128', 'AS11351', 'AS11492', 'AS19108', 'AS30036', 'AS812', 'AS577', 'AS855',
+  'AS852', 'AS6327', 'AS5769', 'AS13768',
   // Europe
-  'AS2856', 'AS5089', 'AS5607', 'AS13285', 'AS3320', 'AS3209', 'AS6805', 'AS8881', 'AS3215',
-  'AS12322', 'AS15557', 'AS5410', 'AS3303', 'AS1136', 'AS9143', 'AS5432', 'AS3352', 'AS3269',
-  'AS12874', 'AS3301', 'AS2119', 'AS1257', 'AS8422', 'AS13030', 'AS5617', 'AS3243',
+  'AS2856', 'AS5400', 'AS5089', 'AS5607', 'AS13285', 'AS6871', 'AS5378', 'AS3320', 'AS3209',
+  'AS31334', 'AS6805', 'AS8881', 'AS6802', 'AS13184', 'AS3215', 'AS12322', 'AS15557', 'AS5410',
+  'AS3303', 'AS1136', 'AS9143', 'AS6830', 'AS33915', 'AS15435', 'AS5432', 'AS3352', 'AS12479',
+  'AS6739', 'AS15704', 'AS3269', 'AS12874', 'AS30722', 'AS1267', 'AS3301', 'AS2119', 'AS29695',
+  'AS1257', 'AS3292', 'AS16086', 'AS1759', 'AS6667', 'AS8422', 'AS8447', 'AS13030', 'AS5617',
+  'AS12741', 'AS8708', 'AS3243', 'AS2860', 'AS6799', 'AS9121', 'AS34984', 'AS12389', 'AS3216',
   // Asia-Pacific
-  'AS4713', 'AS2516', 'AS17676', 'AS2527', 'AS4766', 'AS9318', 'AS3786', 'AS3462', 'AS9269',
-  'AS4760', 'AS9304', 'AS3758', 'AS7473', 'AS4657', 'AS17547', 'AS1221', 'AS7474', 'AS7545',
-  'AS4764', 'AS4134', 'AS4812', 'AS4837', 'AS17621', 'AS17623', 'AS9808', 'AS56040', 'AS56046',
-  'AS55836', 'AS24560', 'AS17974', 'AS45629',
-  // Latin America
-  'AS26599', 'AS28573', 'AS8151', 'AS7303', 'AS22927',
+  'AS4713', 'AS2516', 'AS17676', 'AS2527', 'AS17511', 'AS4716', 'AS2497', 'AS18126', 'AS4766',
+  'AS9318', 'AS3786', 'AS3462', 'AS9924', 'AS18182', 'AS4780', 'AS9269', 'AS4760', 'AS9304',
+  'AS3758', 'AS4657', 'AS17547', 'AS4788', 'AS9930', 'AS9299', 'AS4775', 'AS132199', 'AS17974',
+  'AS7713', 'AS45629', 'AS7470', 'AS131445', 'AS45899', 'AS7552', 'AS18403', 'AS1221', 'AS7474',
+  'AS7545', 'AS4764', 'AS9500', 'AS4771', 'AS4134', 'AS4812', 'AS4837', 'AS17621', 'AS17623',
+  'AS17816', 'AS9808', 'AS56040', 'AS56041', 'AS56046', 'AS56048', 'AS55836', 'AS24560', 'AS9829',
+  'AS133982',
+  // Latin America & Middle East / Africa
+  'AS26599', 'AS28573', 'AS7738', 'AS8151', 'AS7303', 'AS22927', 'AS22047', 'AS7418', 'AS3816',
+  'AS6147', 'AS39891', 'AS25019', 'AS5384', 'AS15802', 'AS8781', 'AS8551', 'AS5713',
 ]);
+
+function isKnownCatalogAsn(asn) {
+  if (!asn) return false;
+  return Boolean(
+    COMMERCIAL_VPN_ASNS[asn] ||
+      ULTRA_PROXY_VPS_ASNS.has(asn) ||
+      HIGH_TUNNEL_VPS_ASNS.has(asn) ||
+      TRANSIT_WHOLESALE_ASNS[asn] ||
+      CDN_ASNS[asn] ||
+      PLATFORM_ASNS[asn] ||
+      VERIFIED_RESIDENTIAL_ISP_ASNS.has(asn)
+  );
+}
 
 const SELF_REPORTED_RES_PTR_RE = /\b(dsl|adsl|vdsl|cable|fiber|ftth|broadband|dynamic|dyn|dhcp|res|residential|home|cpe|pool|client)\b/i;
 const SELF_REPORTED_RES_RDAP_RE = /\b(residential|home\s*broadband|ftth|adsl|home-pool|res-pool|consumer\s*broadband)\b/i;
@@ -350,7 +445,8 @@ const DATACENTER_KEYWORDS = [
   'contabo', 'scaleway', 'oracle', 'alibaba', 'aliyun', 'tencent cloud', 'huawei cloud',
   'ucloud', 'bandwagon', 'it7', 'racknerd', 'buyvm', 'frantech', 'colocrossing',
   'psychz', 'zenlayer', 'softlayer', 'ibm cloud', 'hosting', 'datacenter',
-  'data center', 'server', 'vps', 'cloud', 'cdn', 'dedicated', 'colocation', 'isp-host',
+  'data center', 'server', 'vps', 'vds', 'cloud', 'cdn', 'dedicated', 'colocation', 'isp-host',
+  'rechenzentrum', 'hebergement', 'baremetal', '机房', '数据中心', '云服务器', '機房', 'データセンター', 'ホスティング',
 ];
 
 const RESIDENTIAL_KEYWORDS = [
@@ -359,8 +455,11 @@ const RESIDENTIAL_KEYWORDS = [
   'deutsche telekom', 'vodafone', 'orange', 'telefonica', 'bt group', 'virgin media',
   'sky broadband', 'ntt communications', 'kddi', 'softbank bb', 'kt corp', 'sk broadband',
   'lg uplus', 'chunghwa', 'hinet', 'telstra', 'rogers', 'bell canada', 'telus',
-  'free sas', 'sfr', 'swisscom', 'kpn', 'ziggo', 'proximus', 'starlink', 'residential',
-  'broadband', 'fiber', 'ftth', 'adsl', 'cable', 'home',
+  'free sas', 'sfr', 'swisscom', 'kpn', 'ziggo', 'proximus', 'starlink', 'rostelecom',
+  'turk telekom', 'superonline', 'singnet', 'starhub', 'aussie broadband', 'optus',
+  'spark nz', 'pldt', 'telkom indonesia', 'vnpt', 'viettel', 'fpt telecom', 'telmex',
+  'hikari', 'glasfaser', 'bredband', 'kabel deutschland', 'residential',
+  'broadband', 'fiber', 'ftth', 'adsl', 'vdsl', 'cable', 'home', '宽带', '寬頻', '光回線',
 ];
 
 const MOBILE_KEYWORDS = [
@@ -619,6 +718,7 @@ export function classifyIpType({
   geoJs,
   ipQuery,
   peeringDb,
+  asnTopology = null,
   proxyCheck,
   shodan,
   rdap,
@@ -636,11 +736,16 @@ export function classifyIpType({
   const rdapDescrText = `${(rdap?.descr || []).join(' ')} ${(rdap?.remarks || []).join(' ')}`;
   const peeringType = String(peeringDb?.infoType || '').trim();
   const peeringName = String(peeringDb?.name || '').trim();
+  const topoProfile = asnTopology?.profile || null;
+  const topoProxyUpstreams = (asnTopology?.upstreamAsns || []).filter((u) => PROXY_HEAVY_UPSTREAM_ASNS.has(u));
 
   // Separate operator/ASN identity text from surface/self-reported PTR text so spoofed residential PTRs cannot override provider type
   const operatorText = `${orgText || ''} ${ipApi?.as || ''} ${ipApi?.asname || ''} ${ipInfo?.org || ''} ${ipSb?.organization || ''} ${ipSb?.asn_organization || ''} ${geoJs?.organization_name || ''} ${ipQuery?.isp?.org || ''} ${ipQuery?.isp?.isp || ''} ${peeringName} ${rdap?.org || ''} ${rdap?.netname || ''} ${rdapDescrText}`.toLowerCase();
   const text = `${operatorText} ${ptr || ''} ${proxyCheck?.provider || ''} ${proxyCheck?.organisation || ''} ${proxyCheck?.type || ''}`.toLowerCase();
   const pcType = String(proxyCheck?.type || '').toLowerCase();
+
+  const ipcatDcHit = Boolean(feedsRes?.ipcatDc?.listed);
+  const ipcatVendor = feedsRes?.ipcatDc?.vendor || null;
 
   const knownPublicDns = KNOWN_PUBLIC_DNS_MAP[ipLower] || null;
   let vendor =
@@ -648,7 +753,8 @@ export function classifyIpType({
     (asn && PLATFORM_ASNS[asn]) ||
     (asn && CDN_ASNS[asn]) ||
     (asn && TRANSIT_WHOLESALE_ASNS[asn]) ||
-    detectKnownVendor(operatorText, asn);
+    detectKnownVendor(operatorText, asn) ||
+    ipcatVendor;
 
   const isStarlink = asn === 'AS14593' || /\bstarlink\b/i.test(operatorText);
   const isIcloudRelay = /\b(icloud.*relay|mask\.icloud|mask-h2\.icloud|icloud-content)\b/i.test(text);
@@ -711,6 +817,19 @@ export function classifyIpType({
   const peeringVerifiedResidential = peeringType === 'Cable/DSL/ISP';
   const operatorBroadbandKeyword = RESIDENTIAL_KEYWORDS.some((kw) => operatorText.includes(kw));
 
+  // Unknown-ASN BGP topology forensic signals (RIPEstat announced-prefixes + asn-neighbours)
+  const topoSuspiciousHosting = Boolean(
+    !asnVerifiedResidential &&
+      !peeringVerifiedResidential &&
+      ((topoProfile === 'fragmented_stub' && topoProxyUpstreams.length > 0) ||
+        (topoProfile === 'tiny_stub' && topoProxyUpstreams.length > 0))
+  );
+  const topoFragmentedOrTinyStub = Boolean(
+    !asnVerifiedResidential &&
+      !peeringVerifiedResidential &&
+      (topoProfile === 'fragmented_stub' || topoProfile === 'tiny_stub')
+  );
+
   const isKnownTransitAsn = Boolean(asn && TRANSIT_WHOLESALE_ASNS[asn]);
   const isHostingFlag =
     !isStarlink &&
@@ -721,6 +840,8 @@ export function classifyIpType({
     (isWarp ||
       isIcloudRelay ||
       x4bnetDcHit ||
+      ipcatDcHit ||
+      topoSuspiciousHosting ||
       (ipQueryDc && !asnVerifiedResidential && !peeringVerifiedResidential && !isKnownTransitAsn) ||
       Boolean(ipApi?.hosting) ||
       hasIdcMarker ||
@@ -775,6 +896,15 @@ export function classifyIpType({
   if (ptr && SELF_REPORTED_RES_PTR_RE.test(ptr)) residentialClaims.push(`Residential PTR (${ptr})`);
   if (SELF_REPORTED_RES_RDAP_RE.test(`${rdap?.netname || ''} ${rdapDescrText}`)) residentialClaims.push('RDAP/WHOIS residential label');
 
+  // Unknown regional carrier verified via RIPEstat BGP topology (large IPv4 footprint + >=5 downstream ASNs + residential consumer indicator)
+  const topoVerifiedMajorCarrier = Boolean(
+    topoProfile === 'major_carrier' &&
+      !isHostingFlag &&
+      !isTransitFlag &&
+      !isKnownTransitAsn &&
+      (residentialClaims.length > 0 || spfblAttrHit || operatorBroadbandKeyword)
+  );
+
   // Strict provider-authoritative consumer broadband check (PTR or ProxyCheck alone NEVER qualifies!)
   const isVerifiedResidentialProvider =
     !isHostingFlag &&
@@ -783,7 +913,13 @@ export function classifyIpType({
     !isCdnFlag &&
     !isPlatformFlag &&
     !isEducation &&
-    (isStarlink || isGoogleFiber || asnVerifiedResidential || peeringVerifiedResidential || operatorBroadbandKeyword);
+    !topoFragmentedOrTinyStub &&
+    (isStarlink ||
+      isGoogleFiber ||
+      asnVerifiedResidential ||
+      peeringVerifiedResidential ||
+      operatorBroadbandKeyword ||
+      topoVerifiedMajorCarrier);
 
   const isEnterprisePeering = ['Enterprise', 'Government', 'Non-Profit'].includes(peeringType);
   const isBusinessHint =
@@ -795,6 +931,11 @@ export function classifyIpType({
 
   if (vendor) signals.push(`Vendor / Infra: ${vendor}`);
   if (peeringType) signals.push(`PeeringDB ASN Type: ${peeringType}${peeringName ? ` (${peeringName})` : ''}`);
+  if (asnTopology) {
+    signals.push(
+      `RIPEstat BGP Topology: ${topoProfile} (${(asnTopology.v4TotalIps || 0).toLocaleString()} IPv4s, ${asnTopology.v4PrefixCount} prefixes, ${asnTopology.slash24Ratio}% /24, ${asnTopology.rightNeighbours} customer ASNs)`
+    );
+  }
 
   let code = 'business';
   let subType = 'commercial';
@@ -879,7 +1020,7 @@ export function classifyIpType({
       subType = 'carrier_idc';
       label = '运营商 IDC 数据中心 (Carrier IDC)';
       usage = 'Carrier Datacenter / Server Hosting';
-    } else if (hasIpBrokerMarker) {
+    } else if (hasIpBrokerMarker || topoSuspiciousHosting) {
       subType = 'leased_hosting';
       label = '租赁 / 托管机房段 (Leased Hosting / Broker)';
       usage = 'IP Broker / Leased Hosting Block';
@@ -889,10 +1030,12 @@ export function classifyIpType({
       usage = 'Cloud / VPS / Hosting';
     }
     confidence =
-      isWarp || isIcloudRelay || x4bnetDcHit || ipQueryDc || ipApi?.hosting || hasIdcMarker || isVpsOrCloudAsn ? 95 : 88;
+      isWarp || isIcloudRelay || x4bnetDcHit || ipcatDcHit || ipQueryDc || ipApi?.hosting || hasIdcMarker || isVpsOrCloudAsn ? 95 : 88;
     if (isWarp) signals.push('Cloudflare WARP egress IP range');
     if (isIcloudRelay) signals.push('Apple iCloud Private Relay marker');
-    if (x4bnetDcHit) signals.push(`X4BNet Datacenter CIDR (${feedsRes.x4bnetDc.cidr})`);
+    if (x4bnetDcHit) signals.push(`Global Datacenter/VPN CIDR (${feedsRes.x4bnetDc.cidr})`);
+    if (ipcatDcHit) signals.push(`IPcat Named Datacenter (${ipcatVendor}: ${feedsRes.ipcatDc.range})`);
+    if (topoSuspiciousHosting) signals.push(`Unknown stub ASN routed via proxy-heavy upstream(s): ${topoProxyUpstreams.join(', ')}`);
     if (ipQueryDc) signals.push('IPQuery datacenter flag');
     if (ipApi?.hosting) signals.push('IP-API hosting flag');
     if (hasIdcMarker) signals.push(`IDC ASN/Org marker (${ipApi?.asname || asn || 'IDC'})`);
@@ -966,6 +1109,8 @@ export function classifyIpType({
     isWarp ||
     isIcloudRelay ||
     x4bnetDcHit ||
+    ipcatDcHit ||
+    topoSuspiciousHosting ||
     isTransitFlag ||
     peeringType === 'Content' ||
     peeringType === 'NSP' ||
@@ -1113,6 +1258,7 @@ export function evaluateAnonymity({
   ptr = null,
   prefix = null,
   rdap = null,
+  asnTopology = null,
   fcrdnsVerified = false,
   ipType = {},
   nativeCheck = {},
@@ -1148,6 +1294,7 @@ export function evaluateAnonymity({
 
   const x4bnetHit = Boolean(feedsRes?.x4bnetVpn?.listed);
   const x4bnetDcHit = Boolean(feedsRes?.x4bnetDc?.listed);
+  const ipcatDcHit = Boolean(feedsRes?.ipcatDc?.listed);
   const mullvadHit = Boolean(feedsRes?.mullvadVpn?.listed);
   const nordVpnHit = Boolean(feedsRes?.nordVpn?.listed);
   const ivpnHit = Boolean(feedsRes?.ivpn?.listed);
@@ -1209,8 +1356,37 @@ export function evaluateAnonymity({
     orgVpnHint;
 
   const pcExplicitProxy = pcProxyYes && !isTor && !isVpn;
-  const ipApiProxyTrusted = Boolean(ipApi?.proxy) && !isInfraExempt;
+  const pcRisk = typeof proxyCheck?.risk === 'number' ? proxyCheck.risk : null;
+  const ipApiProxyRaw = Boolean(ipApi?.proxy) && !isInfraExempt;
   const resProxyFarmConfirmed = Boolean((ipType.isResidential || ipType.isMobile) && proxyNeighbors >= 3);
+
+  // Single-Weak-Signal Guard: on a verified consumer residential/mobile ISP, an isolated ipApi.proxy=true
+  // with ZERO corroboration from all 17 feeds, 15 DNSBLs, IPQuery, ProxyCheck, Shodan, or /24 neighbors
+  // is downgraded to suspected (moderate risk) rather than blindly condemned as a confirmed proxy.
+  const corroboratingProxyCount = [
+    openProxyHit,
+    ipQueryProxy,
+    ipQueryVpn,
+    pcExplicitProxy,
+    freeIpProxyHit,
+    proxyDnsblHit,
+    shodanTags.includes('proxy'),
+    Boolean(ipqs?.proxy),
+    hasOpenProxyPorts,
+    proxyNeighbors >= 1,
+    vpnNeighbors >= 1,
+    ptrVpnHint,
+    pcRisk !== null && pcRisk >= 50,
+    ipQueryRiskScore !== null && ipQueryRiskScore >= 50,
+  ].filter(Boolean).length;
+
+  const isCleanVerifiedConsumerIsp = Boolean(
+    (ipType.isResidential || ipType.isMobile) && !ipType.residentialSpoofed && !ipType.isDatacenter
+  );
+  const singleWeakSignalGuard = Boolean(
+    ipApiProxyRaw && !isTor && !isVpn && isCleanVerifiedConsumerIsp && corroboratingProxyCount === 0
+  );
+  const ipApiProxyTrusted = ipApiProxyRaw && !singleWeakSignalGuard;
 
   const baseIsProxy =
     openProxyHit ||
@@ -1224,29 +1400,43 @@ export function evaluateAnonymity({
     hasOpenProxyPorts ||
     resProxyFarmConfirmed;
 
-  // Strict Unlisted-IP Behavioral, Structural (BGP/RDAP/Broker), & Fake-Residential Heuristic Engine
+  // Strict Unlisted-IP Behavioral, Structural (BGP/Topology/RDAP/Broker), & Fake-Residential Heuristic Engine
   const has443OnlyNo80 = openPorts.some((p) => p.port === 443) && !openPorts.some((p) => p.port === 80);
   const hasStandardWeb = openPorts.some((p) => p.port === 80) && openPorts.some((p) => p.port === 443);
   const hasSelfSignedTag = shodanTags.includes('self-signed');
   const hasGenericVpsPtr = GENERIC_VPS_PTR_RE.test(ptr || '');
-  const pcRisk = typeof proxyCheck?.risk === 'number' ? proxyCheck.risk : null;
   const bgpPrefixLen = parsePrefixLen(prefix);
   const rdapBlob = `${rdap?.status || ''} ${rdap?.netname || ''} ${rdap?.org || ''} ${(rdap?.descr || []).join(' ')} ${(rdap?.remarks || []).join(' ')}`;
   const hasBrokerOrLeasedRdap = IP_BROKER_LEASE_RE.test(rdapBlob);
+
+  const topoProfile = asnTopology?.profile || null;
+  const topoProxyUpstreams = (asnTopology?.upstreamAsns || []).filter((u) => PROXY_HEAVY_UPSTREAM_ASNS.has(u));
+  const topoIsStub = Boolean(asnTopology && asnTopology.rightNeighbours === 0);
+  const topoIsSuspiciousStub = Boolean(
+    topoProfile === 'fragmented_stub' ||
+      (topoProfile === 'tiny_stub' && !ipType.isResidential) ||
+      (topoIsStub && topoProxyUpstreams.length > 0)
+  );
+
   const isDatacenterCandidate = Boolean(
     isUltraProxyVpsAsn ||
       isHighTunnelVpsAsn ||
       ipType.isDatacenter ||
       ipType.isTransit ||
       ipType.residentialSpoofed ||
-      x4bnetDcHit
+      x4bnetDcHit ||
+      ipcatDcHit ||
+      topoIsSuspiciousStub
   );
 
   let tunnelScore = 0;
   const tunnelReasons = [];
 
   if (!isTor && !isVpn && !baseIsProxy && !isInfraExempt) {
-    if (isDatacenterCandidate) {
+    if (singleWeakSignalGuard) {
+      tunnelScore += 42;
+      tunnelReasons.push('IP-API proxy flag (single uncorroborated signal on verified residential ISP — downgraded to suspected)');
+    } else if (isDatacenterCandidate) {
       if (isUltraProxyVpsAsn) {
         tunnelScore += 36;
         tunnelReasons.push(`Ultra-high proxy/airport VPS ASN (${asn})`);
@@ -1263,7 +1453,24 @@ export function evaluateAnonymity({
 
       if (x4bnetDcHit && !ipApi?.hosting) {
         tunnelScore += 18;
-        tunnelReasons.push(`Unlisted stealth hosting hit X4BNet Datacenter CIDR (${feedsRes.x4bnetDc.cidr})`);
+        tunnelReasons.push(`Unlisted stealth hosting hit Global Datacenter/VPN CIDR (${feedsRes.x4bnetDc.cidr})`);
+      }
+      if (ipcatDcHit && !ipApi?.hosting && !x4bnetDcHit) {
+        tunnelScore += 18;
+        tunnelReasons.push(`Unlisted stealth hosting hit IPcat Datacenter (${feedsRes.ipcatDc.vendor})`);
+      }
+      if (topoProfile === 'fragmented_stub') {
+        tunnelScore += 22;
+        tunnelReasons.push(
+          `Unknown fragmented stub ASN (${asnTopology.slash24Ratio}% /24 blocks across ${asnTopology.v4PrefixCount} prefixes, 0 customer ASNs)`
+        );
+      } else if (topoProfile === 'tiny_stub' && !ipType.isResidential) {
+        tunnelScore += 14;
+        tunnelReasons.push(`Unknown tiny stub ASN (${(asnTopology.v4TotalIps || 0).toLocaleString()} IPv4s, 0 customer ASNs)`);
+      }
+      if (topoIsStub && topoProxyUpstreams.length > 0) {
+        tunnelScore += 18;
+        tunnelReasons.push(`Stub ASN buys transit from proxy-heavy upstream(s): ${topoProxyUpstreams.join(', ')}`);
       }
       if (ipType.residentialSpoofed) {
         tunnelScore += 32;
@@ -1357,6 +1564,7 @@ export function evaluateAnonymity({
         !hasGenericVpsPtr &&
         !ipType.residentialSpoofed &&
         !hasBrokerOrLeasedRdap &&
+        !topoIsSuspiciousStub &&
         fcrdnsVerified &&
         hasStandardWeb &&
         !hasTunnelPorts &&
@@ -1381,7 +1589,7 @@ export function evaluateAnonymity({
   }
 
   tunnelScore = Math.max(0, Math.min(100, tunnelScore));
-  // Strict escalation: tunnelScore >= 65 promotes unlisted stealth VPS / fake-residential proxy directly to confirmed isProxy
+  // Strict escalation: tunnelScore >= 65 promotes unlisted stealth VPS / fake-residential / suspicious stub proxy directly to confirmed isProxy
   const tunnelEscalated = isDatacenterCandidate && tunnelScore >= 65;
   const isProxy = baseIsProxy || tunnelEscalated;
   const tunnelSuspected = !isProxy && tunnelScore >= 38;
@@ -1427,8 +1635,33 @@ export function evaluateAnonymity({
     if (ptrVpnHint) c += 15;
     if (ipqs?.vpn || ipqs?.proxy) c += 20;
     confidence = Math.min(98, c);
+  } else if (singleWeakSignalGuard) {
+    confidence = 46;
   } else if (tunnelSuspected) {
     confidence = Math.min(74, tunnelScore + 8);
+  }
+
+  // 4-tier normalized proxy risk level
+  let proxyRiskLevel = 'low';
+  if (
+    isTor ||
+    mullvadHit ||
+    nordVpnHit ||
+    ivpnHit ||
+    openProxyHit ||
+    isWarp ||
+    isIcloudRelay ||
+    Boolean(commercialVpnAsnName) ||
+    vpnSubnetConfirmed ||
+    resProxyFarmConfirmed ||
+    (isVpn && confidence >= 85) ||
+    (baseIsProxy && corroboratingProxyCount >= 2)
+  ) {
+    proxyRiskLevel = 'confirmed';
+  } else if (isVpn || isProxy || tunnelEscalated) {
+    proxyRiskLevel = 'high';
+  } else if (tunnelSuspected || singleWeakSignalGuard) {
+    proxyRiskLevel = 'moderate';
   }
 
   const evidence = [];
@@ -1479,6 +1712,7 @@ export function evaluateAnonymity({
     (openProxyHit ? `${feedsRes.openProxy.protocol} Proxy` : null) ||
     (tunnelEscalated ? (ipType.residentialSpoofed ? 'Fake Residential / VPS Proxy' : 'VPS Proxy / Tunnel') : null) ||
     (isProxy ? proxyCheck?.type || 'Proxy' : null) ||
+    (singleWeakSignalGuard ? 'Suspected Proxy (Single Signal)' : null) ||
     (tunnelSuspected ? (ipType.residentialSpoofed ? 'Suspected Fake Residential' : 'Suspected Proxy / Tunnel') : 'None');
 
   return {
@@ -1488,6 +1722,8 @@ export function evaluateAnonymity({
     isResidentialProxy,
     tunnelSuspected,
     tunnelEscalated,
+    singleWeakSignalGuard,
+    proxyRiskLevel,
     tunnelScore,
     confidence,
     isDatacenter: Boolean(ipType.isDatacenter),
@@ -1498,6 +1734,7 @@ export function evaluateAnonymity({
     ipQueryRisk: ipQueryRiskScore,
     x4bnetVpn: feedsRes?.x4bnetVpn || { listed: false, cidr: null },
     x4bnetDc: feedsRes?.x4bnetDc || { listed: false, cidr: null },
+    ipcatDc: feedsRes?.ipcatDc || { listed: false, vendor: null, range: null },
     mullvadVpn: feedsRes?.mullvadVpn || { listed: false, hostname: null, provider: null, type: null, city: null },
     nordVpn: feedsRes?.nordVpn || { listed: false, hostname: null, provider: null },
     ivpn: feedsRes?.ivpn || { listed: false, hostname: null, provider: null, type: null, city: null },
@@ -1783,7 +2020,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
     proxycheck: env.PROXYCHECK_API_KEY || '',
   };
 
-  const cacheKey = `${ip}|${lang}|v3.7`;
+  const cacheKey = `${ip}|${lang}|v3.8`;
   if (!options.fresh && reportCache.has(cacheKey)) {
     const cached = reportCache.get(cacheKey);
     if (Date.now() - cached.ts < CACHE_TTL_MS) {
@@ -1803,10 +2040,11 @@ export async function analyzeTarget(rawTarget, options = {}) {
   }
 
   const skippedRes = { ok: false, skipped: true, latencyMs: 0, data: null, error: 'skipped' };
+  const feedsWarmAtStart = areFeedsWarm();
 
-  // Chain RPKI + PeeringDB ASN network-type lookup in parallel right after RIPEstat network-info
+  // Chain RPKI + PeeringDB ASN network-type lookup, and conditionally run RIPEstat BGP Topology profiling for unknown ASNs
   const ripeNetAndRpkiPromise = fetchRipeNetworkInfo(ip).then(async (netRes) => {
-    const originAsn = netRes.ok ? netRes.data?.asns?.[0] : null;
+    const originAsn = netRes.ok ? normalizeAsn(netRes.data?.asns?.[0]) : null;
     const bgpPrefix = netRes.ok ? netRes.data?.prefix : null;
     if (originAsn) {
       const [rpkiRes, peeringRes] = await Promise.all([
@@ -1815,12 +2053,22 @@ export async function analyzeTarget(rawTarget, options = {}) {
           : Promise.resolve({ ok: false, skipped: true, latencyMs: 0, data: null, error: 'No BGP prefix' }),
         fetchPeeringDbAsn(originAsn),
       ]);
-      return { netRes, rpkiRes, peeringRes };
+      // Only fetch RIPEstat BGP ASN topology when ASN is NOT in our known catalog AND not found in PeeringDB
+      // On Cloudflare Workers Free (50 subrequest cap), wait until feeds are warm so cold starts never exceed 50 subrequests
+      const shouldProfileTopology =
+        !isKnownCatalogAsn(originAsn) &&
+        !peeringRes?.data?.found &&
+        (!isEdge || feedsWarmAtStart);
+      const topoRes = shouldProfileTopology
+        ? await fetchRipeAsnTopology(originAsn)
+        : { ok: false, skipped: true, latencyMs: 0, data: null, error: 'skipped' };
+      return { netRes, rpkiRes, peeringRes, topoRes };
     }
     return {
       netRes,
       rpkiRes: { ok: false, skipped: true, latencyMs: 0, data: null, error: 'No BGP prefix' },
       peeringRes: { ok: false, skipped: true, latencyMs: 0, data: null, error: 'No ASN' },
+      topoRes: { ok: false, skipped: true, latencyMs: 0, data: null, error: 'No ASN' },
     };
   });
 
@@ -1871,13 +2119,14 @@ export async function analyzeTarget(rawTarget, options = {}) {
     fetchVirusTotal(ip, keys.virustotal),
   ]);
 
-  const { netRes: ripeNetRes, rpkiRes, peeringRes } = ripePair;
+  const { netRes: ripeNetRes, rpkiRes, peeringRes, topoRes } = ripePair;
 
   const ipApi = ipApiRes.ok ? ipApiRes.data : null;
   const ipSb = ipSbRes.ok ? ipSbRes.data : null;
   const geoJs = geoJsRes.ok ? geoJsRes.data : null;
   const ipQuery = ipQueryRes.ok ? ipQueryRes.data : null;
   const peeringDb = peeringRes?.ok ? peeringRes.data : null;
+  const asnTopology = topoRes?.ok ? topoRes.data : null;
   const freeIp = freeIpRes.ok ? freeIpRes.data : null;
   const ipLoc = ipLocRes.ok ? ipLocRes.data : null;
   const ipWho = ipWhoRes.ok ? ipWhoRes.data : null;
@@ -1942,6 +2191,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
     geoJs,
     ipQuery,
     peeringDb,
+    asnTopology,
     proxyCheck,
     shodan,
     rdap,
@@ -1993,6 +2243,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
     ptr,
     prefix,
     rdap,
+    asnTopology,
     fcrdnsVerified: Boolean(rdnsRes?.fcrdnsVerified),
     ipType,
     nativeCheck,
@@ -2015,6 +2266,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
     isResidentialProxy,
     tunnelSuspected,
     tunnelEscalated,
+    singleWeakSignalGuard,
     tunnelScore,
     vpnProvider,
     _flags: { mullvadHit, nordVpnHit, ivpnHit, x4bnetHit, openProxyHit, pcRisk, pcTypeLower },
@@ -2050,6 +2302,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
     Boolean(feedsRes.feodoBotnetC2) ||
     Boolean(feedsRes.spamhausDrop?.listed) ||
     Boolean(feedsRes.fireholL1?.listed) ||
+    Boolean(feedsRes.fireholL2?.listed) ||
     attackDnsblHits.length > 0 ||
     sansAttacks > 0 ||
     sansCount > 0 ||
@@ -2066,11 +2319,12 @@ export async function analyzeTarget(rawTarget, options = {}) {
   const attackEvidence = [];
   if (feedsRes.spamhausDrop?.listed) attackEvidence.push(`Spamhaus DROP (${feedsRes.spamhausDrop.cidr} ${feedsRes.spamhausDrop.sbl || ''})`);
   if (feedsRes.fireholL1?.listed) attackEvidence.push(`FireHOL L1 (${feedsRes.fireholL1.cidr})`);
+  if (feedsRes.fireholL2?.listed) attackEvidence.push(`FireHOL L2 (${feedsRes.fireholL2.cidr})`);
   if (feedsRes.feodoBotnetC2) attackEvidence.push('abuse.ch Feodo Botnet C2');
   if (feedsRes.emergingThreatsCompromised) attackEvidence.push('Proofpoint Emerging Threats Compromised');
   if (feedsRes.blocklistDeActiveAttacker) attackEvidence.push('Blocklist.de 48h Active Attackers');
   if (feedsRes.cinsArmyThreatActor) attackEvidence.push('CINS Army Threat Actors');
-  if (feedsRes.ipsumListed) attackEvidence.push('IPsum Level 3+ Multi-Feed Block');
+  if (feedsRes.ipsumListed) attackEvidence.push('IPsum Level 2+ Multi-Feed Block');
   if (feedsRes.greenSnowAttacker) attackEvidence.push('GreenSnow Active Attackers');
   if (sansAttacks > 0 || sansCount > 0) attackEvidence.push(`SANS ISC: ${sansCount} packets / ${sansAttacks} targets`);
   if (attackDnsblHits.length > 0) attackEvidence.push(`Attack DNSBL: ${attackDnsblHits.map((h) => h.name).join(', ')}`);
@@ -2118,6 +2372,8 @@ export async function analyzeTarget(rawTarget, options = {}) {
     deduct(28, bt(lang, 'f_tunnel_l'), 'anonymity', `${bt(lang, 'f_tunnel_d')} (${tunnelScore}/100)`);
   } else if (isProxy) {
     deduct(32, bt(lang, 'f_proxy_l'), 'anonymity', bt(lang, 'f_proxy_d'));
+  } else if (singleWeakSignalGuard) {
+    deduct(12, bt(lang, 'f_weak_proxy_l'), 'anonymity', bt(lang, 'f_weak_proxy_d'));
   } else if (tunnelSuspected) {
     deduct(18, bt(lang, 'f_tunnel_l'), 'anonymity', `${bt(lang, 'f_tunnel_d')} (${tunnelScore}/100)`);
   }
@@ -2133,7 +2389,8 @@ export async function analyzeTarget(rawTarget, options = {}) {
     deduct(12, bt(lang, 'f_transit_l'), 'type', bt(lang, 'f_transit_d'));
   }
   if (ipType.residentialSpoofed) {
-    deduct(14, bt(lang, 'f_fake_res_l'), 'type', bt(lang, 'f_fake_res_d'));
+    // Avoid over-stacking when residentialSpoofed already drove strict tunnelEscalated (-28)
+    deduct(tunnelEscalated ? 8 : 14, bt(lang, 'f_fake_res_l'), 'type', bt(lang, 'f_fake_res_d'));
   }
   if (nativeCheck.status === 'broadcast') {
     deduct(10, bt(lang, 'f_broadcast_l'), 'native', bt(lang, 'f_broadcast_d', { reg: nativeCheck.regCountry, geo: nativeCheck.geoCountry }));
@@ -2157,23 +2414,26 @@ export async function analyzeTarget(rawTarget, options = {}) {
   if (feedsRes.fireholL1?.listed && !feedsRes.spamhausDrop?.listed) {
     deduct(32, bt(lang, 'f_firehol_l'), 'attack', bt(lang, 'f_firehol_d', { cidr: feedsRes.fireholL1.cidr }));
   }
+  if (feedsRes.fireholL2?.listed && !feedsRes.spamhausDrop?.listed && !feedsRes.fireholL1?.listed) {
+    deduct(22, bt(lang, 'f_firehol2_l'), 'attack', bt(lang, 'f_firehol2_d', { cidr: feedsRes.fireholL2.cidr }));
+  }
   if (feedsRes.feodoBotnetC2) {
     deduct(40, bt(lang, 'f_feodo_l'), 'attack', bt(lang, 'f_feodo_d'));
   }
   if (feedsRes.blocklistDeActiveAttacker) {
-    deduct(26, bt(lang, 'f_blde_l'), 'attack', bt(lang, 'f_blde_d'));
+    deduct(24, bt(lang, 'f_blde_l'), 'attack', bt(lang, 'f_blde_d'));
   }
   if (feedsRes.cinsArmyThreatActor) {
-    deduct(22, bt(lang, 'f_cins_l'), 'attack', bt(lang, 'f_cins_d'));
+    deduct(20, bt(lang, 'f_cins_l'), 'attack', bt(lang, 'f_cins_d'));
   }
   if (feedsRes.emergingThreatsCompromised) {
-    deduct(24, bt(lang, 'f_et_l'), 'attack', bt(lang, 'f_et_d'));
+    deduct(22, bt(lang, 'f_et_l'), 'attack', bt(lang, 'f_et_d'));
   }
   if (feedsRes.ipsumListed) {
-    deduct(20, bt(lang, 'f_ipsum_l'), 'attack', bt(lang, 'f_ipsum_d'));
+    deduct(16, bt(lang, 'f_ipsum_l'), 'attack', bt(lang, 'f_ipsum_d'));
   }
   if (feedsRes.greenSnowAttacker) {
-    deduct(18, bt(lang, 'f_gs_l'), 'attack', bt(lang, 'f_gs_d'));
+    deduct(16, bt(lang, 'f_gs_l'), 'attack', bt(lang, 'f_gs_d'));
   }
   if (sansAttacks > 0 || sansCount > 0) {
     deduct(
@@ -2265,6 +2525,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
     fcrdnsVerified: Boolean(rdnsRes?.fcrdnsVerified),
     fcrdnsIps: rdnsRes?.fcrdnsIps || [],
     sharedDevices: proxyCheck?.devices || null,
+    asnTopology,
   };
 
   const purityObj = { score: purityScore, riskScore, grade: purityGrade, level: purityLevel, factors };
@@ -2370,17 +2631,19 @@ export async function analyzeTarget(rawTarget, options = {}) {
       id: 'feeds',
       name:
         lang === 'en'
-          ? '15 Threat / VPN / DC / Proxy Feeds'
+          ? '17 Threat / VPN / DC / Proxy Feeds'
           : lang === 'ja'
-            ? '15大 脅威・VPN・DC・Proxy DB'
+            ? '17大 脅威・VPN・DC・Proxy DB'
             : lang === 'zh-TW'
-              ? '15大威脅 / VPN / 機房 / 代理庫'
-              : '15大威胁 / VPN / 机房 / 代理库',
+              ? '17大威脅 / VPN / 機房 / 代理庫'
+              : '17大威胁 / VPN / 机房 / 代理库',
       ok: true,
       latencyMs: 0,
       error: null,
     },
   ];
+
+  if (!topoRes?.skipped) sources.push({ id: 'ripe-topology', name: 'RIPEstat ASN Topology', ok: Boolean(topoRes?.ok), latencyMs: topoRes?.latencyMs || 0, error: topoRes?.error || null });
 
   if (!ipLocRes.skipped) sources.push({ id: 'iploc', name: 'IPLocation', ok: ipLocRes.ok, latencyMs: ipLocRes.latencyMs, error: ipLocRes.error });
 
@@ -2440,7 +2703,7 @@ function buildSpecialIpReport(ip, specialLabel, resolvedFrom, allResolvedIps) {
     cached: false,
     geo: { country: 'Private / Reserved', countryCode: null, continent: '', continentCode: '', region: '', city: specialLabel, zip: null, lat: null, lon: null, timezone: null, utcOffset: null, flagEmoji: '🏠' },
     geoConsensus: { consensusCode: null, agreementPct: 100, hasDrift: false, distinctCountries: [], totalSources: 0, entries: [], summary: 'Private IP' },
-    network: { asn: null, asName: null, isp: 'Private Network', org: specialLabel, prefix: null, ptr: null, fcrdnsVerified: false, fcrdnsIps: [], sharedDevices: null },
+    network: { asn: null, asName: null, isp: 'Private Network', org: specialLabel, prefix: null, ptr: null, fcrdnsVerified: false, fcrdnsIps: [], sharedDevices: null, asnTopology: null },
     bgpSecurity: { status: 'unknown', label: 'Non-public BGP', prefix: null, origin: null, roaCount: 0 },
     rdap: null,
     ipType: {
@@ -2464,7 +2727,7 @@ function buildSpecialIpReport(ip, specialLabel, resolvedFrom, allResolvedIps) {
     },
     nativeCheck: { status: 'unknown', label: 'Non-public IP', isNative: null, regCountry: null, geoCountry: null, rir: null, detail: 'Private address' },
     purity: { score: 100, riskScore: 0, grade: 'Reserved', level: 'good', factors: [{ label: specialLabel, impact: 0, category: 'clean', detail: specialLabel }] },
-    anonymity: { isProxy: false, isVpn: false, isTor: false, isResidentialProxy: false, tunnelSuspected: false, tunnelScore: 0, confidence: 0, isDatacenter: false, isAnonymous: false, vpnProvider: null, proxyType: 'None', proxyCheckRisk: null, evidence: [] },
+    anonymity: { isProxy: false, isVpn: false, isTor: false, isResidentialProxy: false, tunnelSuspected: false, tunnelEscalated: false, singleWeakSignalGuard: false, proxyRiskLevel: 'low', tunnelScore: 0, confidence: 0, isDatacenter: false, isAnonymous: false, vpnProvider: null, proxyType: 'None', proxyCheckRisk: null, evidence: [] },
     abuse: {
       isAbuser: false,
       isAttackSource: false,
@@ -2472,7 +2735,7 @@ function buildSpecialIpReport(ip, specialLabel, resolvedFrom, allResolvedIps) {
       stopForumSpam: null,
       sansIsc: null,
       shodan: null,
-      threatFeeds: { torExitListed: false, blocklistDeActiveAttacker: false, cinsArmyThreatActor: false, emergingThreatsCompromised: false, ipsumListed: false, greenSnowAttacker: false, feodoBotnetC2: false, spamhausDrop: { listed: false }, fireholL1: { listed: false }, x4bnetVpn: { listed: false }, mullvadVpn: { listed: false }, openProxy: { listed: false } },
+      threatFeeds: { torExitListed: false, blocklistDeActiveAttacker: false, cinsArmyThreatActor: false, emergingThreatsCompromised: false, ipsumListed: false, greenSnowAttacker: false, feodoBotnetC2: false, spamhausDrop: { listed: false }, fireholL1: { listed: false }, fireholL2: { listed: false }, x4bnetVpn: { listed: false }, x4bnetDc: { listed: false }, ipcatDc: { listed: false }, mullvadVpn: { listed: false }, openProxy: { listed: false } },
       abuseIpdb: null,
       ipqs: null,
       virusTotal: null,

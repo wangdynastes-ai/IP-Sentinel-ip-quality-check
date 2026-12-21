@@ -224,3 +224,67 @@ test('Self-reported residential IP operated by hosting / cloud / transit / non-b
   assert.equal(realRegionalIsp.residentialSpoofed, false);
   assert.equal(realRegionalIsp.ispStructure.code, 'dual_isp');
 });
+
+test('Unknown ASN classification via IPcat Named Datacenter and RIPEstat BGP Topology (fragmented_stub vs major_carrier)', () => {
+  // Case 1: Completely unknown ASN unflagged by ipApi, caught via IPcat Named Datacenter + vendor extracted
+  const ipcatHit = classifyIpType({
+    ip: '198.51.100.150',
+    asn: 'AS399911',
+    ptr: 'home-150.stealthnet.example',
+    orgText: 'StealthNet Services',
+    ipApi: { hosting: false, mobile: false },
+    feedsRes: { ipcatDc: { listed: true, vendor: 'M247 Europe', range: '198.51.100.0 - 198.51.100.255' } },
+  });
+  assert.equal(ipcatHit.code, 'datacenter');
+  assert.equal(ipcatHit.isDatacenter, true);
+  assert.equal(ipcatHit.vendor, 'M247 Europe');
+  assert.equal(ipcatHit.residentialSpoofed, true);
+
+  // Case 2: Unknown fragmented stub ASN buying transit from proxy-heavy upstream (AS9009 M247) -> leased_hosting + residentialSpoofed
+  const fragmentedStub = classifyIpType({
+    ip: '198.51.100.160',
+    asn: 'AS399912',
+    ptr: 'res-cable-160.fakeisp.example',
+    orgText: 'Obscure Net Ltd',
+    ipApi: { hosting: false, mobile: false },
+    asnTopology: {
+      asn: 'AS399912',
+      v4PrefixCount: 10,
+      v6PrefixCount: 0,
+      v4TotalIps: 2560,
+      slash24Count: 9,
+      slash24Ratio: 90,
+      leftNeighbours: 2,
+      rightNeighbours: 0,
+      upstreamAsns: ['AS9009', 'AS62240'],
+      profile: 'fragmented_stub',
+    },
+  });
+  assert.equal(fragmentedStub.code, 'datacenter');
+  assert.equal(fragmentedStub.subType, 'leased_hosting');
+  assert.equal(fragmentedStub.residentialSpoofed, true);
+
+  // Case 3: Unknown genuine regional major carrier with 0 PeeringDB record verified via RIPEstat BGP Topology
+  const unknownMajorCarrier = classifyIpType({
+    ip: '198.51.100.170',
+    asn: 'AS399913',
+    ptr: 'dyn-170.regional-isp.example',
+    orgText: 'Regional Telecom Group',
+    ipApi: { hosting: false, mobile: false },
+    asnTopology: {
+      asn: 'AS399913',
+      v4PrefixCount: 18,
+      v6PrefixCount: 4,
+      v4TotalIps: 262144,
+      slash24Count: 2,
+      slash24Ratio: 11,
+      leftNeighbours: 4,
+      rightNeighbours: 14,
+      upstreamAsns: ['AS3356', 'AS1299'],
+      profile: 'major_carrier',
+    },
+  });
+  assert.equal(unknownMajorCarrier.code, 'residential');
+  assert.equal(unknownMajorCarrier.isResidential, true);
+  assert.equal(unknownMajorCarrier.residentialSpoofed, false);
+});

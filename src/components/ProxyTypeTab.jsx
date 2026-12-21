@@ -169,6 +169,29 @@ export default function ProxyTypeTab({ report }) {
             </div>
           )}
 
+          {network.asnTopology && (
+            <div
+              className={`alert-box ${
+                network.asnTopology.profile === 'fragmented_stub' || network.asnTopology.profile === 'tiny_stub'
+                  ? 'alert-warn'
+                  : network.asnTopology.profile === 'major_carrier'
+                    ? 'alert-ok'
+                    : 'alert-info'
+              }`}
+              style={{ marginBottom: 14, padding: '10px 13px' }}
+            >
+              <Network size={17} style={{ flexShrink: 0, marginTop: 2 }} />
+              <div>
+                <strong>
+                  {t('ptTopoTitle')} · {t(`ptTopo_${network.asnTopology.profile}`)}
+                </strong>
+                <div className="mono" style={{ fontSize: 11.5, marginTop: 2 }}>
+                  {(network.asnTopology.v4TotalIps || 0).toLocaleString()} IPv4 · {network.asnTopology.v4PrefixCount} Prefixes ({network.asnTopology.slash24Ratio}% /24) · Up {network.asnTopology.leftNeighbours} / Down {network.asnTopology.rightNeighbours}
+                </div>
+              </div>
+            </div>
+          )}
+
           <div className="kv-grid" style={{ marginTop: 0 }}>
             <div className="kv-item">
               <span className="kv-label">{t('ptRir')}</span>
@@ -217,7 +240,11 @@ export default function ProxyTypeTab({ report }) {
           </h3>
           <span
             className={`tab-badge ${
-              anonymity.isAnonymous ? 'badge-danger' : anonymity.tunnelSuspected ? 'badge-warn' : 'badge-ok'
+              anonymity.proxyRiskLevel === 'confirmed' || anonymity.proxyRiskLevel === 'high'
+                ? 'badge-danger'
+                : anonymity.proxyRiskLevel === 'moderate' || anonymity.tunnelSuspected
+                  ? 'badge-warn'
+                  : 'badge-ok'
             }`}
           >
             {anonymity.isAnonymous

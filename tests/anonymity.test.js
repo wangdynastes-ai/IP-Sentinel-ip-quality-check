@@ -244,3 +244,86 @@ test('Unlisted IP with 0 feed hits, 0 DNSBL hits, and 0 Shodan ports is caught v
   assert.equal(ipqAnon.isAnonymous, true);
   assert.ok(ipqAnon.evidence.includes('IPQuery VPN flag'));
 });
+
+test('Unknown fragmented stub ASN with proxy-heavy upstream is unmasked via RIPEstat BGP topology heuristics', () => {
+  const topo = {
+    asn: 'AS399912',
+    v4PrefixCount: 12,
+    v6PrefixCount: 0,
+    v4TotalIps: 3072,
+    slash24Count: 11,
+    slash24Ratio: 92,
+    leftNeighbours: 2,
+    rightNeighbours: 0,
+    upstreamAsns: ['AS9009', 'AS62240'],
+    profile: 'fragmented_stub',
+  };
+  const stubType = classifyIpType({
+    ip: '198.51.100.160',
+    asn: 'AS399912',
+    ptr: null,
+    orgText: 'Obscure Net Ltd',
+    ipApi: { hosting: false, proxy: false },
+    asnTopology: topo,
+  });
+  const res = evaluateAnonymity({
+    ip: '198.51.100.160',
+    asn: 'AS399912',
+    ptr: null,
+    prefix: '198.51.100.0/24',
+    asnTopology: topo,
+    ipType: stubType,
+    nativeCheck: { status: 'native', regCountry: 'NL', geoCountry: 'NL' },
+    ipApi: { hosting: false, proxy: false },
+    openPorts: [],
+    shodanTags: [],
+  });
+  // 18 (dc) + 22 (fragmented_stub) + 18 (proxy-heavy upstream) + 14 (small /24) + 14 (missing PTR) = 86 -> escalated!
+  assert.equal(res.tunnelEscalated, true);
+  assert.equal(res.isProxy, true);
+  assert.equal(res.proxyRiskLevel, 'high');
+  assert.ok(res.tunnelScore >= 80);
+  assert.ok(res.evidence.some((e) => e.includes('fragmented stub ASN')));
+});
+
+test('Single-Weak-Signal Guard downgrades isolated ipApi.proxy=true on verified residential ISP, while keeping corroborated or datacenter proxies strict', () => {
+  // 1. Clean Comcast residential ISP with ONLY noisy ipApi.proxy=true and 0 corroborating signals -> downgraded to moderate suspected
+  const isolatedRes = evaluateAnonymity({
+    ip: '73.15.22.10',
+    asn: 'AS7922',
+    ptr: 'c-73-15-22-10.hsd1.ca.comcast.net',
+    ipType: { isResidential: true, isDatacenter: false, residentialSpoofed: false },
+    ipApi: { proxy: true, hosting: false },
+    feedsRes: { subnetContamination: { vpnNeighbors: 0, proxyNeighbors: 0, pollutedNeighbors: 0 } },
+  });
+  assert.equal(isolatedRes.singleWeakSignalGuard, true);
+  assert.equal(isolatedRes.isProxy, false);
+  assert.equal(isolatedRes.tunnelSuspected, true);
+  assert.equal(isolatedRes.proxyRiskLevel, 'moderate');
+  assert.equal(isolatedRes.confidence, 46);
+
+  // 2. Same residential ISP when corroborated by even 1 proxy neighbor in same /24 -> stays strict isProxy + isResidentialProxy
+  const corroboratedRes = evaluateAnonymity({
+    ip: '73.15.22.10',
+    asn: 'AS7922',
+    ptr: 'c-73-15-22-10.hsd1.ca.comcast.net',
+    ipType: { isResidential: true, isDatacenter: false, residentialSpoofed: false },
+    ipApi: { proxy: true, hosting: false },
+    feedsRes: { subnetContamination: { vpnNeighbors: 0, proxyNeighbors: 1, pollutedNeighbors: 0 } },
+  });
+  assert.equal(corroboratedRes.singleWeakSignalGuard, false);
+  assert.equal(corroboratedRes.isProxy, true);
+  assert.equal(corroboratedRes.isResidentialProxy, true);
+  assert.equal(corroboratedRes.proxyRiskLevel, 'high');
+
+  // 3. Datacenter host with ipApi.proxy=true is NEVER granted the residential weak-signal guard -> stays strict isProxy
+  const dcProxy = evaluateAnonymity({
+    ip: '198.51.100.50',
+    asn: 'AS14061',
+    ipType: { isResidential: false, isDatacenter: true, residentialSpoofed: false },
+    ipApi: { proxy: true, hosting: true },
+  });
+  assert.equal(dcProxy.singleWeakSignalGuard, false);
+  assert.equal(dcProxy.isProxy, true);
+  assert.equal(dcProxy.proxyRiskLevel, 'high');
+});

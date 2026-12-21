@@ -47,19 +47,21 @@ export default function AbuseAttackTab({ report, onSelectIp }) {
   const feedRows = [
     { name: 'Spamhaus DROP (CIDR)', hit: Boolean(feeds.spamhausDrop?.listed), extra: feeds.spamhausDrop?.listed ? `${feeds.spamhausDrop.cidr} ${feeds.spamhausDrop.sbl || ''}` : null },
     { name: 'FireHOL Level 1 (CIDR)', hit: Boolean(feeds.fireholL1?.listed), extra: feeds.fireholL1?.listed ? feeds.fireholL1.cidr : null },
+    { name: 'FireHOL Level 2 (20k Attack CIDR)', hit: Boolean(feeds.fireholL2?.listed), extra: feeds.fireholL2?.listed ? feeds.fireholL2.cidr : null },
     { name: 'abuse.ch Feodo Botnet C2', hit: Boolean(feeds.feodoBotnetC2) },
     { name: 'Blocklist.de (48h Attackers)', hit: Boolean(feeds.blocklistDeActiveAttacker) },
     { name: 'CINS Army Threat Actors', hit: Boolean(feeds.cinsArmyThreatActor) },
     { name: 'Proofpoint Emerging Threats', hit: Boolean(feeds.emergingThreatsCompromised) },
-    { name: 'IPsum Level 3+ Multi-Feed', hit: Boolean(feeds.ipsumListed) },
+    { name: 'IPsum Level 2+ Multi-Feed (42k)', hit: Boolean(feeds.ipsumListed) },
     { name: 'GreenSnow Live Attackers', hit: Boolean(feeds.greenSnowAttacker) },
     { name: 'Tor Project Official Exits', hit: Boolean(feeds.torExitListed) },
     { name: 'X4BNet Commercial VPN (CIDR)', hit: Boolean(feeds.x4bnetVpn?.listed), extra: feeds.x4bnetVpn?.listed ? feeds.x4bnetVpn.cidr : null },
-    { name: 'X4BNet Datacenter Ranges (46k CIDR)', hit: Boolean(feeds.x4bnetDc?.listed), infoOnly: true, extra: feeds.x4bnetDc?.listed ? feeds.x4bnetDc.cidr : null },
+    { name: 'Global Datacenter / VPN Ranges (88k CIDR)', hit: Boolean(feeds.x4bnetDc?.listed), infoOnly: true, extra: feeds.x4bnetDc?.listed ? feeds.x4bnetDc.cidr : null },
+    { name: 'IPcat Named Datacenters (3.4k Ranges)', hit: Boolean(feeds.ipcatDc?.listed), infoOnly: true, extra: feeds.ipcatDc?.listed ? `${feeds.ipcatDc.vendor}` : null },
     { name: 'Mullvad VPN Official Relays', hit: Boolean(feeds.mullvadVpn?.listed), extra: feeds.mullvadVpn?.listed ? feeds.mullvadVpn.hostname : null },
     { name: 'NordVPN Official Servers', hit: Boolean(feeds.nordVpn?.listed), extra: feeds.nordVpn?.listed ? feeds.nordVpn.hostname : null },
     { name: 'IVPN Official Relays', hit: Boolean(feeds.ivpn?.listed), extra: feeds.ivpn?.listed ? feeds.ivpn.hostname : null },
-    { name: 'Live Open Proxy Lists (Monosans / Proxifly / SpeedX / FireHOL)', hit: Boolean(feeds.openProxy?.listed), extra: feeds.openProxy?.listed ? `${feeds.openProxy.source} · ${feeds.openProxy.protocol}${feeds.openProxy.port ? `:${feeds.openProxy.port}` : ''}` : null },
+    { name: 'Live Open Proxy Lists (Monosans / Proxifly / FireHOL SOCKS & SSL)', hit: Boolean(feeds.openProxy?.listed), extra: feeds.openProxy?.listed ? `${feeds.openProxy.source} · ${feeds.openProxy.protocol}${feeds.openProxy.port ? `:${feeds.openProxy.port}` : ''}` : null },
   ];
 
   const feedHitCount = feedRows.filter((f) => f.hit && !f.infoOnly).length;

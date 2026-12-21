@@ -233,7 +233,7 @@ async function handleApi(request, env, ctx) {
 
     const cache = caches.default;
     const cacheKey = new Request(
-      `https://ip-sentinel-cache.local/analyze-v37?target=${encodeURIComponent(target.toLowerCase())}&lang=${encodeURIComponent(lang)}`
+      `https://ip-sentinel-cache.local/analyze-v38?target=${encodeURIComponent(target.toLowerCase())}&lang=${encodeURIComponent(lang)}`
     );
 
     if (!fresh) {

@@ -259,7 +259,7 @@ export default function App() {
           <div style={{ minWidth: 0 }}>
             <div className="brand-title">
               IP Sentinel
-              <span className="tab-badge badge-info">v3.6</span>
+              <span className="tab-badge badge-info">v3.7</span>
             </div>
             <div className="brand-sub">{t('brandSub')}</div>
           </div>
@@ -484,7 +484,7 @@ export default function App() {
 
       <footer className="footer">
         <span>
-          IP Sentinel v3.6 · {t('footerNote')}
+          IP Sentinel v3.7 · {t('footerNote')}
         </span>
         <button type="button" onClick={() => setShowPrivacy(true)}>
           {t('privacyLink')}
