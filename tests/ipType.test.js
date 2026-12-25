@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyIpType } from '../server/services/analyzer.js';
+import { classifyIpType, checkSpecialIp } from '../server/services/analyzer.js';
 
 test('8.8.8.8 is classified as Public DNS Resolver (Google Public DNS) with 99% confidence', () => {
   const res = classifyIpType({
@@ -366,4 +366,39 @@ test('Official Cloud Region registries (GCP/OCI/DO) and Stripe/UptimeRobot white
   assert.equal(stripeApi.isDatacenter, false);
   assert.equal(stripeApi.vendor, 'Stripe Official API');
   assert.equal(stripeApi.confidence, 98);
+});
+
+test('Documentation / test-net and IANA special ranges are flagged as non-public, while globally reachable addresses stay public', () => {
+  const specialIps = [
+    '192.0.2.1',
+    '198.51.100.1',
+    '203.0.113.1',
+    '192.88.99.1',
+    '192.0.0.1',
+    '198.18.0.1',
+    '2001:db8::1',
+    '3fff::1',
+    '2001:10::1',
+    '100::1',
+    'febf::1',
+    'fe80::1',
+    '::1',
+  ];
+  for (const ip of specialIps) {
+    assert.equal(checkSpecialIp(ip).special, true, `${ip} should be special`);
+  }
+
+  const publicIps = [
+    '1.1.1.1',
+    '8.8.8.8',
+    '13.107.42.14',
+    '192.0.0.9',
+    '192.0.0.10',
+    '2001:4860:4860::8888',
+    '2606:4700:4700::1111',
+    '2400:3200::1',
+  ];
+  for (const ip of publicIps) {
+    assert.equal(checkSpecialIp(ip).special, false, `${ip} should stay public`);
+  }
 });

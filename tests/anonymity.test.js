@@ -278,11 +278,11 @@ test('Unknown fragmented stub ASN with proxy-heavy upstream is unmasked via RIPE
     openPorts: [],
     shodanTags: [],
   });
-  // 18 (dc) + 22 (fragmented_stub) + 18 (proxy-heavy upstream) + 14 (small /24) + 14 (missing PTR) = 86 -> escalated!
+  // 12 (dc) + 22 (fragmented_stub) + 18 (proxy-heavy upstream) + 8 (small /24) + 10 (missing PTR) = 70 -> escalated!
   assert.equal(res.tunnelEscalated, true);
   assert.equal(res.isProxy, true);
   assert.equal(res.proxyRiskLevel, 'high');
-  assert.ok(res.tunnelScore >= 80);
+  assert.ok(res.tunnelScore >= 65);
   assert.ok(res.evidence.some((e) => e.includes('fragmented stub ASN')));
 });
 
@@ -385,4 +385,56 @@ test('Official Riseup VPN gateways and Tailscale DERP relays trigger 99% confirm
   assert.equal(derp.confidence, 99);
   assert.equal(derp.proxyRiskLevel, 'confirmed');
   assert.match(derp.vpnProvider, /Tailscale DERP Relay.*New York City/);
+});
+
+test('Cloud-hosted CDN/anycast sites without PTR (Microsoft/LinkedIn edge, GitHub on Azure) are not mislabeled as tunnel proxies', () => {
+  const microsoftEdge = evaluateAnonymity({
+    ip: '13.107.42.14',
+    asn: 'AS8068',
+    ptr: null,
+    prefix: '13.107.42.0/24',
+    ipType: { isDatacenter: true, ispStructure: { code: 'pure_idc' } },
+    ipApi: { hosting: true },
+    feedsRes: {
+      x4bnetDc: { listed: true, cidr: '13.104.0.0/14' },
+      subnetContamination: { vpnNeighbors: 0, proxyNeighbors: 0, pollutedNeighbors: 0 },
+    },
+    openPorts: [{ port: 80 }, { port: 443 }],
+    shodanTags: ['cloud'],
+    shodanHostnames: ['www.linkedin.com', 'afd-l-anycast.linkedin.com', 'static.licdn.com'],
+    nativeCheck: { status: 'unknown' },
+  });
+  assert.equal(microsoftEdge.tunnelSuspected, false);
+  assert.equal(microsoftEdge.isProxy, false);
+  assert.equal(microsoftEdge.isAnonymous, false);
+
+  const githubOnAzure = evaluateAnonymity({
+    ip: '20.27.163.208',
+    asn: 'AS8075',
+    ptr: null,
+    prefix: '20.27.163.0/24',
+    ipType: { isDatacenter: true, ispStructure: { code: 'pure_idc' } },
+    ipApi: { hosting: true },
+    feedsRes: {
+      x4bnetDc: { listed: true, cidr: '20.0.0.0/11' },
+      subnetContamination: { vpnNeighbors: 0, proxyNeighbors: 0, pollutedNeighbors: 0 },
+    },
+    openPorts: [{ port: 22 }, { port: 80 }, { port: 443 }],
+    shodanTags: ['cloud', 'pqc'],
+    shodanHostnames: ['www.github.com', 'github.com'],
+    nativeCheck: { status: 'broadcast', regCountry: 'US', geoCountry: 'JP' },
+  });
+  assert.equal(githubOnAzure.tunnelSuspected, false);
+  assert.equal(githubOnAzure.isProxy, false);
+
+  // Bare cloud VPS with no ports / no PTR / clean /24 has too little evidence to be branded as a tunnel
+  const bareVps = evaluateAnonymity({
+    ip: '104.248.67.81',
+    asn: 'AS14061',
+    ptr: null,
+    ipType: { isDatacenter: true, ispStructure: { code: 'pure_idc' } },
+    feedsRes: { subnetContamination: { vpnNeighbors: 0, proxyNeighbors: 0, pollutedNeighbors: 0 } },
+  });
+  assert.equal(bareVps.tunnelSuspected, false);
+  assert.equal(bareVps.isAnonymous, false);
 });

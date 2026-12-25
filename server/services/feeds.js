@@ -1880,7 +1880,8 @@ function analyzeSubnetContamination(ip, loadedThreatFeeds, proxyListFeeds, vpnFe
   const pollutedNeighbors = neighborMap.size;
   let level = 'clean';
   if (dropMatch) level = 'critical';
-  else if (fireholMatch || pollutedNeighbors >= 10 || proxyNeighbors >= 5) level = 'high';
+  else if (pollutedNeighbors >= 10 || proxyNeighbors >= 5) level = 'high';
+  else if (fireholMatch && (pollutedNeighbors >= 1 || proxyNeighbors >= 1 || vpnNeighbors >= 1)) level = 'high';
   else if (pollutedNeighbors >= 3 || proxyNeighbors >= 2 || vpnNeighbors >= 2) level = 'medium';
   else if (pollutedNeighbors >= 1 || proxyNeighbors >= 1 || vpnNeighbors >= 1) level = 'low';
 

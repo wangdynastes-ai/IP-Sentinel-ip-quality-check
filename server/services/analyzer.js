@@ -479,6 +479,9 @@ const VPN_PTR_KEYWORDS = [
   'oxylabs', 'smartproxy', 'v2ray', 'xray', 'trojan', 'hysteria', 'shadowsocks',
 ];
 
+// Shodan hostnames that clearly indicate a proxy/VPN endpoint (used to avoid treating them as a legitimate web identity)
+const SHODAN_HOSTNAME_PROXY_RE = /\b(vpn|tor|proxy|socks|socks5|mullvad|nordvpn|expressvpn|protonvpn|surfshark|wireguard|openvpn|ivpn|airvpn|hidemyass|tunnelbear|zscaler|netskope|brightdata|luminati|oxylabs|smartproxy|v2ray|xray|trojan|hysteria|shadowsocks|tunnel)\b/i;
+
 const GENERIC_VPS_PTR_RE = /\b(linodeusercontent|vultrusercontent|compute\.amazonaws|googleusercontent|digitalocean|contaboserver|hetzner|ovh\.net|kimsufi|ip-\d+-\d+|vps\d*\.|cloudserver|staticip|dynamicip|your-server\.de|host\.secureserver|members\.linode|ec2-\d+|bc\.googleusercontent)\b/i;
 
 const RISKY_PORTS = {
@@ -549,10 +552,49 @@ const SERVICE_UNSUPPORTED_REGIONS = {
   smtp: new Set(['KP', 'SY']),
 };
 
+// Parse an IPv6 address into 8 numeric hextets (null when unparseable).
+function parseIpv6Hextets(input) {
+  const raw = String(input || '').toLowerCase();
+  if (!raw.includes(':')) return null;
+  const halves = raw.split('::');
+  if (halves.length > 2) return null;
+  const parsePart = (part) => {
+    if (!part) return [];
+    const out = [];
+    const tokens = part.split(':');
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (i === tokens.length - 1 && tok.includes('.')) {
+        if (!isIPv4(tok)) return null;
+        const nums = tok.split('.').map(Number);
+        out.push(((nums[0] << 8) | nums[1]).toString(16), ((nums[2] << 8) | nums[3]).toString(16));
+      } else if (/^[0-9a-f]{1,4}$/.test(tok)) {
+        out.push(tok);
+      } else {
+        return null;
+      }
+    }
+    return out;
+  };
+  const head = parsePart(halves[0]);
+  const tail = halves.length === 2 ? parsePart(halves[1]) : [];
+  if (!head || !tail) return null;
+  let groups;
+  if (halves.length === 2) {
+    const missing = 8 - head.length - tail.length;
+    if (missing < 1) return null;
+    groups = [...head, ...Array(missing).fill('0'), ...tail];
+  } else {
+    if (head.length !== 8) return null;
+    groups = head;
+  }
+  return groups.map((g) => parseInt(g, 16));
+}
+
 export function checkSpecialIp(ip) {
   if (isIPv4(ip)) {
     const parts = ip.split('.').map(Number);
-    const [a, b] = parts;
+    const [a, b, c] = parts;
     if (a === 10) return { special: true, label: 'RFC 1918 私有局域网 (10.0.0.0/8)' };
     if (a === 172 && b >= 16 && b <= 31) return { special: true, label: 'RFC 1918 私有局域网 (172.16.0.0/12)' };
     if (a === 192 && b === 168) return { special: true, label: 'RFC 1918 私有局域网 (192.168.0.0/16)' };
@@ -560,15 +602,29 @@ export function checkSpecialIp(ip) {
     if (a === 100 && b >= 64 && b <= 127) return { special: true, label: 'RFC 6598 运营商级 NAT / CGNAT (100.64.0.0/10)' };
     if (a === 169 && b === 254) return { special: true, label: '链路本地地址 APIPA (169.254.0.0/16)' };
     if (a === 198 && (b === 18 || b === 19)) return { special: true, label: 'RFC 2544 基准测试 / 常见代理 Fake-IP 网段 (198.18.0.0/15)' };
+    if (a === 192 && b === 0 && c === 2) return { special: true, label: 'RFC 5737 文档 / 测试网段 TEST-NET-1 (192.0.2.0/24)' };
+    if (a === 198 && b === 51 && c === 100) return { special: true, label: 'RFC 5737 文档 / 测试网段 TEST-NET-2 (198.51.100.0/24)' };
+    if (a === 203 && b === 0 && c === 113) return { special: true, label: 'RFC 5737 文档 / 测试网段 TEST-NET-3 (203.0.113.0/24)' };
+    if (a === 192 && b === 88 && c === 99) return { special: true, label: 'RFC 7526 6to4 中继任播地址 (192.88.99.0/24)' };
+    // 192.0.0.0/24 为 IETF 协议专用段；其中 .9 / .10 为全球可达的 PCP / TURN 任播地址，保留为公网
+    if (a === 192 && b === 0 && c === 0 && parts[3] !== 9 && parts[3] !== 10) {
+      return { special: true, label: 'RFC 6890 IETF 协议专用地址 (192.0.0.0/24)' };
+    }
     if (a === 0 || a >= 224) return { special: true, label: '保留 / 组播 / 不可路由地址' };
     return { special: false, label: null };
   }
   if (isIPv6(ip)) {
-    const low = ip.toLowerCase();
-    if (low === '::1' || low === '::') return { special: true, label: 'IPv6 回环 / 未指定地址' };
-    if (low.startsWith('fe80:')) return { special: true, label: 'IPv6 链路本地地址 (fe80::/10)' };
-    if (low.startsWith('fc') || low.startsWith('fd')) return { special: true, label: 'IPv6 唯一本地私有地址 ULA (fc00::/7)' };
-    if (low.startsWith('ff')) return { special: true, label: 'IPv6 组播地址 (ff00::/8)' };
+    const h = parseIpv6Hextets(ip);
+    if (!h) return { special: false, label: null };
+    if (h.every((x) => x === 0)) return { special: true, label: 'IPv6 未指定地址 (::)' };
+    if (h.slice(0, 7).every((x) => x === 0) && h[7] === 1) return { special: true, label: 'IPv6 回环地址 (::1)' };
+    if ((h[0] & 0xffc0) === 0xfe80) return { special: true, label: 'IPv6 链路本地地址 (fe80::/10)' };
+    if ((h[0] & 0xfe00) === 0xfc00) return { special: true, label: 'IPv6 唯一本地私有地址 ULA (fc00::/7)' };
+    if ((h[0] & 0xff00) === 0xff00) return { special: true, label: 'IPv6 组播地址 (ff00::/8)' };
+    if (h[0] === 0x2001 && h[1] === 0x0db8) return { special: true, label: 'RFC 3849 IPv6 文档地址段 (2001:db8::/32)' };
+    if (h[0] === 0x3fff && (h[1] & 0xf000) === 0) return { special: true, label: 'RFC 9637 IPv6 文档地址段 (3fff::/20)' };
+    if (h[0] === 0x2001 && (h[1] & 0xfff0) === 0x0010) return { special: true, label: 'RFC 7346 ORCHIDv2 地址段 (2001:10::/28)' };
+    if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return { special: true, label: 'RFC 6666 IPv6 丢弃前缀 (100::/64)' };
     return { special: false, label: null };
   }
   return { special: false, label: null };
@@ -1330,8 +1386,12 @@ export function evaluateAnonymity({
   feedsRes = {},
   openPorts = [],
   shodanTags = [],
+  shodanHostnames = [],
 }) {
   const ipLower = String(ip || '').trim().toLowerCase();
+  const hostnameList = (Array.isArray(shodanHostnames) ? shodanHostnames : [])
+    .map((h) => String(h || '').trim().toLowerCase())
+    .filter(Boolean);
   const pcProxyYes = String(proxyCheck?.proxy || '').toLowerCase() === 'yes';
   const pcTypeLower = String(proxyCheck?.type || '').toLowerCase();
   const ptrLower = String(ptr || '').toLowerCase();
@@ -1519,7 +1579,7 @@ export function evaluateAnonymity({
         tunnelScore += 24;
         tunnelReasons.push(`B2B Transit / Wholesale NSP network (${asn || 'NSP'})`);
       } else if (ipType.ispStructure?.code === 'pure_idc' || ipType.isDatacenter) {
-        tunnelScore += 18;
+        tunnelScore += 12;
         tunnelReasons.push('Pure datacenter / IDC allocation');
       }
 
@@ -1557,11 +1617,11 @@ export function evaluateAnonymity({
         tunnelReasons.push('RDAP/WHOIS IP-broker or sub-allocated/leased range');
       }
       if (bgpPrefixLen !== null && bgpPrefixLen >= 24 && isIPv4(ip)) {
-        tunnelScore += 14;
+        tunnelScore += 8;
         tunnelReasons.push(`Standalone small /${bgpPrefixLen} BGP announcement (${prefix})`);
       }
       if (ipType.ispStructure?.code === 'single_isp' && nativeCheck?.status === 'broadcast') {
-        tunnelScore += 14;
+        tunnelScore += 10;
         tunnelReasons.push('Single-ISP leased block with cross-border broadcast');
       }
 
@@ -1569,7 +1629,7 @@ export function evaluateAnonymity({
         tunnelScore += 16;
         tunnelReasons.push(`Default VPS PTR (${ptr})`);
       } else if (!ptr) {
-        tunnelScore += 14;
+        tunnelScore += 10;
         tunnelReasons.push('Missing PTR on non-residential host');
       } else if (!fcrdnsVerified && !ipType.residentialSpoofed) {
         tunnelScore += 10;
@@ -1577,11 +1637,11 @@ export function evaluateAnonymity({
       }
 
       if (nativeCheck?.status === 'broadcast') {
-        tunnelScore += 18;
+        tunnelScore += 10;
         tunnelReasons.push(`Cross-border broadcast IP (${nativeCheck.regCountry} -> ${nativeCheck.geoCountry})`);
       }
       if (geoConsensus?.hasDrift) {
-        tunnelScore += 12;
+        tunnelScore += 8;
         tunnelReasons.push(`GeoIP drift (${(geoConsensus.distinctCountries || []).join(' vs ')})`);
       }
       if (hasTunnelPorts) {
@@ -1634,20 +1694,25 @@ export function evaluateAnonymity({
         tunnelReasons.push(`${pollutedNeighbors} flagged threat/Tor neighbors in same /24`);
       }
 
-      // Anti-false-positive shield for legitimate production websites hosted on mainstream cloud
+      // Anti-false-positive shield for legitimate production websites / CDN edges hosted on mainstream cloud
+      const hasCleanShodanHostnames = hostnameList.some((h) => h.includes('.') && !SHODAN_HOSTNAME_PROXY_RE.test(h));
+      const hasVerifiedWebIdentity =
+        (Boolean(ptr) && !hasGenericVpsPtr && fcrdnsVerified) ||
+        (hasCleanShodanHostnames && !hasGenericVpsPtr);
       const isLegitWebHost =
-        Boolean(ptr) &&
-        !hasGenericVpsPtr &&
+        hasVerifiedWebIdentity &&
         !ipType.residentialSpoofed &&
         !hasBrokerOrLeasedRdap &&
         !topoIsSuspiciousStub &&
-        fcrdnsVerified &&
         hasStandardWeb &&
         !hasTunnelPorts &&
         !hasStealthHighPort &&
         !hasSelfSignedTag &&
         vpnNeighbors === 0 &&
         proxyNeighbors === 0 &&
+        pollutedNeighbors < 2 &&
+        (pcRisk === null || pcRisk < 33) &&
+        (ipQueryRiskScore === null || ipQueryRiskScore < 25) &&
         !isUltraProxyVpsAsn;
       if (isLegitWebHost) {
         tunnelScore = Math.max(0, tunnelScore - 28);
@@ -2355,6 +2420,7 @@ export async function analyzeTarget(rawTarget, options = {}) {
     feedsRes,
     openPorts,
     shodanTags,
+    shodanHostnames: shodan?.hostnames || [],
   });
 
   const {
@@ -3011,7 +3077,7 @@ function buildSpecialIpReport(ip, specialLabel, resolvedFrom, allResolvedIps) {
       signals: [specialLabel],
     },
     nativeCheck: { status: 'unknown', label: 'Non-public IP', isNative: null, regCountry: null, geoCountry: null, rir: null, detail: 'Private address' },
-    purity: { score: 100, riskScore: 0, grade: 'Reserved', level: 'good', factors: [{ label: specialLabel, impact: 0, category: 'clean', detail: specialLabel }] },
+    purity: { score: 100, riskScore: 0, grade: 'Reserved', level: 'special', factors: [{ label: specialLabel, impact: 0, category: 'clean', detail: specialLabel }] },
     anonymity: { isProxy: false, isVpn: false, isTor: false, isResidentialProxy: false, tunnelSuspected: false, tunnelEscalated: false, singleWeakSignalGuard: false, proxyRiskLevel: 'low', tunnelScore: 0, confidence: 0, isDatacenter: false, isAnonymous: false, vpnProvider: null, proxyType: 'None', proxyCheckRisk: null, evidence: [] },
     abuse: {
       isAbuser: false,
